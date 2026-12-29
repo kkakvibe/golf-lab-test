@@ -78,7 +78,7 @@ pre{background:#141517;color:#dfe2e6;font-size:12px;line-height:1.45;padding:10p
 <script>
 "use strict";
 // 규격: BLE_PROTOCOL.md, 계획 v1.6.2. 보낼 수 있는 명령은 아래 CMD 다섯 개뿐이다.
-const VERSION = "0.2.2";
+const VERSION = "0.2.3";
 const uuid = n => `5034000${n}-2065-6964-6461-63676e697773`;
 const $ = id => document.getElementById(id);
 const { hex, bytes, check } = Sc4;
@@ -317,8 +317,8 @@ async function onFrame(l, f, at, mono) {
       if (l.linked && $("auto").checked) arm(l).catch(e => fail(e, l));
     } else if (r.type === "held") say("error", "어느 샷인지 모호해요", "이전 샷의 조각이 섞였을 수 있어 보관만 했어요.");
   } else if (kind === "y") {
-    if (body[1] === 2) { l.seen2 = true; say("busy", "측정 중", "일반 샷은 결과까지 6초쯤 걸려요."); }
-    else if (body[1] === 1 && l.seen2) { // 감지 뒤 샷 조각 없이 대기로 돌아옴
+    if (body[2] === 2) { l.seen2 = true; say("busy", "측정 중", "일반 샷은 결과까지 6초쯤 걸려요."); }
+    else if (body[2] === 1 && l.seen2) { // 감지 뒤 샷 조각 없이 대기로 돌아옴
       l.seen2 = false; n.silent++; paint();
       say(l.armed ? "ready" : "", l.armed ? "다시 치세요" : "준비 필요", "스윙은 감지됐지만 샷 데이터가 오지 않았어요.");
       await put({ event: "silent_detection", data: { armed: l.armed } }, l.id);
