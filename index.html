@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>SC4 PRO 연결 시험</title>
+<style>
+:root{color-scheme:light;--bg:#e9eaec;--card:#fff;--ink:#141517;--sub:#565a61;--line:#cfd2d6;--hot:#d63f00;--ok:#0b6b3a}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,"Noto Sans KR",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:760px;margin:auto;padding:0 16px 40px}
+h1{font-size:20px;margin:0}h2{font-size:18px;margin:28px 0 8px}
+p{margin:6px 0}.sub{color:var(--sub);font-size:14px}
+#state{background:#33363b;color:#fff;padding:18px 16px 20px}
+#state>div{max-width:760px;margin:auto}
+#state[data-s=ready]{background:var(--ok)}#state[data-s=busy]{background:var(--hot)}#state[data-s=error]{background:#8f1020}
+#big{font-size:34px;font-weight:750;line-height:1.15;margin:8px 0 4px}
+#dots{display:flex;gap:6px;margin-top:12px}#dots i{flex:1;height:8px;border-radius:4px;background:#ffffff40}#dots i.on{background:#fff}
+button,select{font:inherit;min-height:48px;border-radius:10px;border:1px solid var(--ink);background:var(--card);color:var(--ink);padding:0 14px}
+button{font-weight:650;cursor:pointer}button.main{background:var(--ink);color:#fff}
+button:disabled,select:disabled{opacity:.4;cursor:default}
+button[aria-pressed=true]{background:var(--ink);color:#fff}
+:focus-visible{outline:3px solid var(--hot);outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0}.row>*{flex:1 1 140px}
+label{display:block;font-size:14px;color:var(--sub)}label select{display:block;width:100%;color:var(--ink);font-size:16px}
+label.chk{display:flex;align-items:center;gap:10px;min-height:44px;color:var(--ink);font-size:16px}.chk input{width:22px;height:22px;accent-color:var(--ink)}
+.warn{background:#fff;border:2px solid var(--hot);border-radius:10px;padding:12px 14px;margin:14px 0}
+[hidden]{display:none!important}
+#counts{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--line);border-radius:10px;overflow:hidden;margin:0}
+#counts div{background:var(--card);padding:8px 10px}#counts dt{font-size:13px;color:var(--sub)}#counts dd{margin:0;font-size:22px;font-weight:700}
+article{background:var(--card);border-radius:12px;padding:14px;margin:10px 0}
+article header{display:flex;justify-content:space-between;gap:8px;font-weight:700}
+article dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:8px;margin:10px 0}
+article dt{font-size:13px;color:var(--sub)}article dd{margin:0;font-size:19px;font-weight:650}article dd small{font-size:13px;font-weight:400}
+.flag{color:var(--hot);font-size:14px}
+article .row{margin:6px 0}article .row>*{flex:1 1 72px;padding:0 6px}
+pre{background:#141517;color:#dfe2e6;font-size:12px;line-height:1.45;padding:10px;border-radius:10px;max-height:260px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<section id="state" aria-live="polite"><div>
+  <h1>SC4 PRO 연결 시험</h1>
+  <p id="big">연결 전</p><p id="hint">공식 앱의 기록 업로드를 끝내고 앱을 완전히 닫은 뒤 연결하세요.</p>
+  <div id="dots" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+</div></section>
+<main>
+  <p id="env" class="warn" hidden></p>
+  <div class="row"><button id="connect" class="main">SC4 PRO 연결</button><button id="stop" disabled>시험 끝내기</button></div>
+  <div id="offline" class="warn" hidden>
+    <p><b>본체에 저장된 샷이 <span id="offn"></span>개 있어요.</b></p>
+    <p>먼저 "시험 끝내기"를 누르고 공식 앱에서 업로드하는 것을 권해요. 계속하면 기존 기록에 어떤 영향이 있는지 아직 확인되지 않았어요.</p>
+    <button id="goon">그래도 계속하기</button>
+  </div>
+  <div class="row">
+    <label>모드<select id="mode"><option value="0">일반 샷</option><option value="2">스윙 스피드</option></select></label>
+    <label>클럽<select id="club"></select></label>
+  </div>
+  <label class="chk"><input type="checkbox" id="auto" checked>샷마다 측정 준비 자동 전송</label>
+  <button id="ready" disabled>측정 준비 보내기</button>
+
+  <h2>수신 결과</h2>
+  <dl id="counts"></dl>
+  <p class="sub">쳤는데 결과가 안 오면 기록해 주세요.</p>
+  <div class="row"><button data-miss="device_only">본체에는 표시됨</button><button data-miss="none">본체도 인식 못 함</button></div>
+  <div id="shots"></div>
+
+  <h2>결과 보내기</h2>
+  <p class="sub">파일에는 샷 기록과 통신 내용이 들어가요. 장비 이름과 시리얼은 빼고 저장해요.</p>
+  <div class="row"><button id="save" class="main">결과 파일 저장</button><button id="copy">결과 복사</button></div>
+  <button id="clear">이 브라우저의 시험 기록 지우기</button>
+  <p id="msg" role="status"></p>
+  <h2>통신 기록</h2>
+  <pre id="log" tabindex="0"></pre>
+</main>
+<script>
+"use strict";
+// 규격: research/sc4-protocol/BLE_PROTOCOL.md. 보낼 수 있는 명령은 아래 CMD 다섯 개뿐이다.
+const VERSION = "0.1.0";
+const uuid = n => `5034000${n}-2065-6964-6461-63676e697773`;
+const $ = id => document.getElementById(id);
+const hex = b => [...b].map(x => x.toString(16).padStart(2, "0")).join("");
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/* ---------- 프레임 ---------- */
+function frame(kind, fill) {
+  const f = new Uint8Array(20);
+  f[0] = 0x53; f[1] = kind.charCodeAt(0); f[18] = 0x45;
+  if (fill) fill(new DataView(f.buffer, 2, 16));
+  f[19] = -f.reduce((a, b) => a + b, 0) & 255;
+  return f;
+}
+const CMD = {
+  time: d => frame("t", v => { v.setUint16(0, d.getFullYear(), true); [d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds()].forEach((x, i) => v.setUint8(2 + i, x)); }),
+  info: () => frame("d"),
+  // 플래그: 모드 1 + 단위 2 + 클럽 32. 단위 4 = m, m/s, m
+  setup: (mode, club) => frame("o", v => { v.setUint8(0, 35); v.setUint8(2, mode); v.setUint8(3, 4); v.setUint8(13, club); }),
+  ready: () => frame("w"),
+  ack: (index, seq) => frame("s", v => { v.setUint16(0, index, true); v.setUint8(2, seq); }),
+};
+const PART = {
+  1: "year:B month:B day:B hour:B minute:B second:B mode:B club:B loft:f unit:B", 2: "pressure:f temperature:f ball_speed:f",
+  3: "club_speed:f launch_angle:f carry:f", 4: "total:f apex:f total_spin:f",
+  5: "launch_direction:f tilt:f cal_c:h cal_d:h equalizer:B", 6: "back_spin:H side_spin:h spin_axis:h attack_angle:h club_path:h",
+};
+const GET = { B: ["getUint8", 1], H: ["getUint16", 2], h: ["getInt16", 2], f: ["getFloat32", 4] };
+function check(f) {
+  return f.length >= 5 && f[0] === 0x53 && f[f.length - 2] === 0x45 && (f.reduce((a, b) => a + b, 0) & 255) === 0;
+}
+function decodeShot(f) {
+  const v = new DataView(f.buffer, f.byteOffset + 2, f.length - 4), seq = v.byteLength === 16 && v.getUint8(2);
+  if (!PART[seq]) return null;
+  const o = { index: v.getUint16(0, true), seq };
+  let at = 3;
+  for (const s of PART[seq].split(" ")) { const [n, t] = s.split(":"); o[n] = v[GET[t][0]](at, true); at += GET[t][1]; }
+  return o;
+}
+class Assembler {
+  index = null; parts = {}; incomplete = 0; duplicate = 0;
+  get size() { return Object.keys(this.parts).length; }
+  drop() { if (this.size && this.size < 6) this.incomplete++; this.index = null; this.parts = {}; }
+  feed(p) {
+    const same = q => q && Object.keys(p).every(k => p[k] === q[k]);
+    if (p.index !== this.index || (p.seq === 1 && this.parts[1] && !same(this.parts[1]))) { this.drop(); this.index = p.index; }
+    if (this.parts[p.seq]) this.duplicate++;
+    const done = this.size === 6;
+    this.parts[p.seq] = p;
+    if (done || this.size < 6) return null;
+    const { seq, ...shot } = Object.assign({}, ...[1, 2, 3, 4, 5, 6].map(i => this.parts[i]));
+    return shot;
+  }
+}
+function normalize(r) {
+  const p = n => String(n).padStart(2, "0"), q = [];
+  const o = {
+    kind: r.mode === 255 ? "speed" : "shot", device_time: `20${p(r.year)}-${p(r.month)}-${p(r.day)}T${p(r.hour)}:${p(r.minute)}:${p(r.second)}`,
+    device_index: r.index, club_code: r.club, club_speed_mps: r.club_speed || null,
+  };
+  if (o.kind === "speed") return { ...o, quality: q };
+  let a = r.launch_angle;
+  if (a >= 100) { a -= 100; q.push("launch_angle_flagged"); }
+  if (Math.abs(r.launch_direction) >= 11.09) q.push("launch_direction_at_limit");
+  const club = r.attack_angle || r.club_path, axis = r.side_spin || r.spin_axis;
+  if (!club) q.push("club_data_missing");
+  if (!axis) q.push("spin_axis_missing");
+  return {
+    ...o, ball_speed_mps: r.ball_speed || null, launch_angle_deg: a, launch_direction_deg: r.launch_direction,
+    carry_m: r.carry, total_m: r.total, apex_m: r.apex, spin_rpm: r.total_spin || null, backspin_rpm: r.back_spin || null,
+    side_spin_rpm: axis ? r.side_spin : null, spin_axis_deg: axis ? r.spin_axis / 100 : null,
+    attack_angle_deg: club ? r.attack_angle / 100 : null, club_path_deg: club ? r.club_path / 100 : null, quality: q,
+  };
+}
+
+/* ---------- 저장: 원본 먼저 ---------- */
+let db;
+const openDb = () => new Promise((ok, no) => {
+  const r = indexedDB.open("sc4-web-poc", 1);
+  r.onupgradeneeded = () => r.result.createObjectStore("log", { autoIncrement: true });
+  r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+});
+const tx = (mode, run) => new Promise((ok, no) => {
+  const t = db.transaction("log", mode), q = run(t.objectStore("log"));
+  t.oncomplete = () => ok(q.result); t.onerror = t.onabort = () => no(t.error);
+});
+async function put(e) {
+  const rec = { t: Date.now(), ...e };
+  await tx("readwrite", s => s.add(rec));
+  show(rec);
+  return rec;
+}
+function show(r) {
+  const t = new Date(r.t).toTimeString().slice(0, 8) + "." + String(r.t % 1000).padStart(3, "0");
+  $("log").textContent = `${t} ${r.dir || "··"} ${r.hex ? String.fromCharCode(parseInt(r.hex.slice(2, 4), 16)) + " " + r.hex : r.event + " " + JSON.stringify(r.data ?? "")}\n` + $("log").textContent.slice(0, 20000);
+}
+
+/* ---------- 화면 ---------- */
+const CLUBS = "W1 W3 W4 W5 W6 W7 U3 U4 U5 U6 U7 I3 I4 I5 I6 I7 I8 I9 PW GW SW LW".split(" ");
+$("club").innerHTML = CLUBS.map((c, i) => `<option value="${i}"${c === "I7" ? " selected" : ""}>${c}</option>`).join("");
+const asm = new Assembler(), n = { shot: 0, speed: 0, bad: 0, silent: 0, device_only: 0, none: 0 };
+let maxAck = 0;
+function state(s, big, hint) { $("state").dataset.s = s; $("big").textContent = big; $("hint").textContent = hint || ""; }
+function paint() {
+  [...$("dots").children].forEach((d, i) => d.classList.toggle("on", !!asm.parts[i + 1]));
+  $("counts").innerHTML = Object.entries({
+    "일반 샷": n.shot, "스피드": n.speed, "조각 누락": asm.incomplete, "중복 조각": asm.duplicate, "깨진 신호": n.bad, "감지 후 무응답": n.silent,
+    "본체만 표시": n.device_only, "둘 다 미인식": n.none, "최대 응답 ms": maxAck,
+  }).map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("");
+}
+const FLAG = { launch_angle_flagged: "발사각은 대체값으로 보여요", launch_direction_at_limit: "방향이 측정 한계(±11.1°)예요", club_data_missing: "어택앵글·클럽패스 없음", spin_axis_missing: "스핀축 없음" };
+const marks = {};
+function card(s) {
+  n[s.kind]++;
+  const f = (x, u, d = 1) => x == null ? "없음" : `${x.toFixed(d)}<small> ${u}</small>`, id = s.device_time + "#" + s.device_index;
+  const rows = s.kind === "speed" ? [["헤드스피드", f(s.club_speed_mps, "m/s")]] : [
+    ["볼스피드", f(s.ball_speed_mps, "m/s")], ["헤드스피드", f(s.club_speed_mps, "m/s")], ["캐리", f(s.carry_m, "m")], ["총거리", f(s.total_m, "m")],
+    ["발사각", f(s.launch_angle_deg, "°")], ["방향", f(s.launch_direction_deg, "°")], ["최고점", f(s.apex_m, "m")], ["스핀", f(s.spin_rpm, "rpm", 0)],
+    ["스핀축", f(s.spin_axis_deg, "°")], ["어택(미검증)", f(s.attack_angle_deg, "°")], ["패스(미검증)", f(s.club_path_deg, "°")]];
+  const el = document.createElement("article");
+  el.dataset.id = id;
+  el.innerHTML = `<header><span>${s.kind === "speed" ? "스윙 스피드" : "샷"} · ${CLUBS[s.club_code] ?? s.club_code}</span><span>${s.device_time.slice(11)}</span></header>
+    <dl>${rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("")}</dl>
+    ${s.quality.map(q => `<p class="flag">${FLAG[q]}</p>`).join("")}
+    <p class="sub">본체 표시와 비교하면?</p><div class="row"><button data-k="match" data-v="same">같음</button><button data-k="match" data-v="different">다름</button></div>
+    ${s.kind === "shot" ? `<p class="sub">실제로 날아간 방향은?</p><div class="row"><button data-k="side" data-v="left">왼쪽</button><button data-k="side" data-v="center">가운데</button><button data-k="side" data-v="right">오른쪽</button></div>` : ""}`;
+  $("shots").prepend(el);
+  paint();
+}
+function mark({ id, k, v }) {
+  (marks[id] ??= {})[k] = v;
+  const el = [...document.querySelectorAll("article")].find(a => a.dataset.id === id);
+  el?.querySelectorAll(`[data-k=${k}]`).forEach(b => b.setAttribute("aria-pressed", b.dataset.v === v));
+}
+$("shots").onclick = e => {
+  const b = e.target.closest("button"); if (!b) return;
+  const data = { id: b.closest("article").dataset.id, k: b.dataset.k, v: b.dataset.v };
+  mark(data); put({ event: "mark", data }).catch(fail);
+};
+document.querySelectorAll("[data-miss]").forEach(b => b.onclick = () => { n[b.dataset.miss]++; paint(); put({ event: "miss", data: b.dataset.miss }).catch(fail); });
+
+/* ---------- 연결 ---------- */
+let device, txChar, linked = false, closing = false, armed = false, seen2 = false, writes = Promise.resolve(), inbox = Promise.resolve(), stall;
+const waiting = {};
+function fail(e) {
+  const m = e?.message || String(e);
+  state("error", "문제가 생겼어요", m); put({ event: "error", data: m }).catch(() => {});
+}
+function send(f) {
+  const job = writes.then(async () => {
+    if (!linked) throw new Error("연결이 끊겨 명령을 보내지 못했어요");
+    await txChar.writeValueWithResponse(f);
+    await put({ dir: "TX", hex: hex(f) });
+  });
+  writes = job.catch(() => {});
+  return job;
+}
+async function request(f, name) {
+  const k = String.fromCharCode(f[1]);
+  let timer;
+  const reply = new Promise((ok, no) => { waiting[k] = ok; timer = setTimeout(() => no(new Error(`${name} 응답이 없어요`)), 4000); });
+  reply.catch(() => {});
+  try {
+    await send(f);
+    const body = await reply;
+    if (body[0] !== 1) throw new Error(`${name} 거부됨 (코드 ${body[0]})`);
+    return body;
+  } finally { clearTimeout(timer); delete waiting[k]; }
+}
+async function arm() {
+  state("", "준비 중", "본체에 측정 준비를 보내고 있어요.");
+  await request(CMD.ready(), "측정 준비");
+  armed = true;
+  if (!asm.size || asm.size === 6) state("ready", "치세요", "측정 준비를 보냈어요.");
+}
+async function setup() { await request(CMD.setup(+$("mode").value, +$("club").value), "모드·클럽 설정"); }
+
+async function onFrame(f, at) {
+  const good = check(f), kind = String.fromCharCode(f[1]);
+  // 시각 응답에는 시리얼이 들어 있어 내용을 남기지 않는다
+  await put({ t: at, dir: "RX", hex: good && kind === "t" ? hex(f.slice(0, 3)) + "(가림)" : hex(f) });
+  if (!good) { n.bad++; return paint(); }
+  const body = f.slice(2, -2);
+  if (kind === "s") {
+    const p = decodeShot(f);
+    if (!p) return put({ event: "unknown_shot_part", data: hex(body) });
+    await send(CMD.ack(p.index, p.seq)); // 원본 저장이 끝난 뒤에만 수신 확인
+    maxAck = Math.max(maxAck, Date.now() - at);
+    armed = seen2 = false;
+    clearTimeout(stall);
+    const shot = asm.feed(p);
+    paint();
+    if (shot) {
+      card(normalize(shot));
+      state("", "받았어요", "다음 샷은 측정 준비를 보낸 뒤 치세요.");
+      // 응답을 기다리는 동안에도 다음 알림을 처리해야 하므로 await하지 않는다
+      if ($("auto").checked) arm().catch(fail);
+    } else if (asm.size < 6) {
+      state("busy", "받는 중", `${asm.size} / 6`);
+      stall = setTimeout(() => { asm.drop(); paint(); state("error", "조각이 빠졌어요", "\"측정 준비 보내기\"를 누르고 다시 해 주세요."); put({ event: "stalled" }).catch(fail); }, 8000);
+    }
+  } else if (kind === "y") {
+    if (body[1] === 2) { seen2 = true; state("busy", "측정 중", "일반 샷은 결과까지 6초쯤 걸려요."); }
+    else if (body[1] === 1 && seen2) { // 감지 뒤 샷 조각 없이 대기로 돌아옴
+      seen2 = false; n.silent++; paint();
+      state(armed ? "ready" : "", armed ? "다시 치세요" : "준비 필요", "스윙은 감지됐지만 샷 데이터가 오지 않았어요.");
+      await put({ event: "silent_detection", data: { armed } });
+    }
+  } else waiting[kind]?.(body);
+}
+
+async function link() {
+  closing = false;
+  state("", "연결 중", "");
+  const server = await device.gatt.connect();
+  const svc = await server.getPrimaryService(uuid(1));
+  txChar = await svc.getCharacteristic(uuid(2));
+  const rx = await svc.getCharacteristic(uuid(3));
+  rx.oncharacteristicvaluechanged = e => {
+    const v = e.target.value, f = new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)), at = Date.now();
+    inbox = inbox.then(() => onFrame(f, at)).catch(fail);
+  };
+  await rx.startNotifications();
+  linked = true;
+  buttons();
+  await put({ event: "connected", data: VERSION });
+  navigator.wakeLock?.request("screen").catch(() => {});
+  await sleep(1200); // 공식 앱도 연결 뒤 1.2초 기다린다
+  await request(CMD.time(new Date()), "시각 맞추기");
+  const info = await request(CMD.info(), "장비 정보");
+  const v = new DataView(info.buffer), data = { main_fw: v.getUint16(4, true), ble_fw: v.getUint16(6, true), battery_level: v.getUint8(10), offline_records: v.getUint16(11, true) };
+  await put({ event: "device_info", data });
+  if (data.offline_records) {
+    $("offn").textContent = data.offline_records; $("offline").hidden = false;
+    return state("", "잠깐 멈췄어요", "본체에 남은 기록을 먼저 확인해 주세요.");
+  }
+  await begin();
+}
+async function begin() {
+  $("offline").hidden = true;
+  await setup();
+  if ($("auto").checked) await arm(); else state("", "준비 안 보냄", "측정 준비 없이 치는 시험이에요.");
+}
+async function unlink() {
+  if (!linked) return;
+  closing = true;
+  try { await request(CMD.setup(0, +$("club").value), "일반 모드 복원"); } catch (e) { put({ event: "error", data: e.message }).catch(() => {}); }
+  device.gatt.disconnect();
+}
+function onLost() {
+  linked = armed = seen2 = false; clearTimeout(stall); asm.drop(); $("offline").hidden = true; buttons(); paint();
+  put({ event: closing ? "disconnected" : "connection_lost" }).catch(fail);
+  if (closing) state("", "시험을 끝냈어요", "아래에서 결과 파일을 저장해 주세요.");
+  else state("error", "연결이 끊겼어요", "\"다시 연결\"을 눌러 주세요. 받은 기록은 저장돼 있어요.");
+  $("connect").textContent = "다시 연결";
+}
+function buttons() { $("connect").disabled = linked; $("stop").disabled = $("ready").disabled = !linked; }
+
+const guard = f => () => Promise.resolve().then(f).catch(fail);
+$("connect").onclick = async () => {
+  $("connect").disabled = true;
+  try {
+    if (!device) {
+      device = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: "SC4PRO" }], optionalServices: [uuid(1)] });
+      device.addEventListener("gattserverdisconnected", onLost);
+    }
+    await link();
+  } catch (e) {
+    if (e.name === "NotFoundError" && !device) state("", "장비를 고르지 않았어요", "본체 전원과 블루투스를 확인하고 다시 눌러 주세요.");
+    else { fail(e); if (!linked) device?.gatt.disconnect(); }
+  }
+  buttons();
+};
+$("stop").onclick = guard(unlink);
+$("goon").onclick = guard(begin);
+$("ready").onclick = guard(() => $("offline").hidden ? arm() : null);
+$("mode").onchange = $("club").onchange = guard(async () => {
+  if (!linked || !$("offline").hidden) return;
+  await setup();
+  if ($("auto").checked) await arm();
+});
+
+/* ---------- 내보내기 ---------- */
+async function report() {
+  return JSON.stringify({ tool: "sc4-web-poc", version: VERSION, exported_at: new Date().toISOString(), browser: navigator.userAgent,
+    counts: { ...n, incomplete: asm.incomplete, duplicate: asm.duplicate, max_ack_ms: maxAck }, marks, log: await tx("readonly", s => s.getAll()) }, null, 1);
+}
+$("save").onclick = guard(async () => {
+  const a = document.createElement("a"), d = new Date();
+  a.href = URL.createObjectURL(new Blob([await report()], { type: "application/json" }));
+  a.download = `sc4-test-${d.getMonth() + 1}-${d.getDate()}-${d.getHours()}${String(d.getMinutes()).padStart(2, "0")}.json`;
+  a.click(); $("msg").textContent = "다운로드 폴더에 저장했어요.";
+});
+$("copy").onclick = async () => {
+  try { await navigator.clipboard.writeText(await report()); $("msg").textContent = "복사했어요."; }
+  catch { $("msg").textContent = "복사하지 못했어요. 파일로 저장해 주세요."; }
+};
+$("clear").onclick = async e => {
+  const b = e.currentTarget;
+  if (b.dataset.sure) { await tx("readwrite", s => s.clear()); return location.reload(); }
+  b.dataset.sure = 1; b.textContent = "한 번 더 누르면 지워요 (장비 기록은 그대로)";
+  setTimeout(() => { delete b.dataset.sure; b.textContent = "이 브라우저의 시험 기록 지우기"; }, 4000);
+};
+
+/* ---------- 시작: 저장된 기록 복원 ---------- */
+(async () => {
+  paint();
+  let problem = "";
+  try {
+    db = await openDb();
+    for (const r of await tx("readonly", s => s.getAll())) {
+      show(r);
+      if (r.dir === "RX") {
+        const f = Uint8Array.from(r.hex.match(/^[0-9a-f]+/)[0].match(/../g), x => parseInt(x, 16));
+        if (r.hex.includes("(")) continue;
+        if (!check(f)) { n.bad++; continue; }
+        const p = f[1] === 0x73 && decodeShot(f), shot = p && asm.feed(p);
+        if (shot) card(normalize(shot));
+      } else if (r.event === "mark") mark(r.data);
+      else if (r.event === "miss") n[r.data]++;
+      else if (r.event === "silent_detection") n.silent++;
+      else if (/^(stalled|disconnected|connection_lost|connected)$/.test(r.event)) asm.drop();
+    }
+    asm.drop(); paint();
+  } catch (e) { problem = "이 브라우저에 기록을 저장할 수 없어요. 시크릿 모드가 아닌 창에서 열어 주세요."; }
+  if (!problem && !window.isSecureContext) problem = "HTTPS 주소로 열어야 블루투스를 쓸 수 있어요.";
+  else if (!problem && !navigator.bluetooth) problem = "이 브라우저는 블루투스 연결을 지원하지 않아요. 안드로이드나 PC의 크롬으로 열어 주세요.";
+  if (problem) { $("env").textContent = problem; $("env").hidden = false; $("connect").disabled = true; }
+})();
+</script>
+</body>
+</html>
