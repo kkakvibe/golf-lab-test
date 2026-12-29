@@ -74,11 +74,11 @@ pre{background:#141517;color:#dfe2e6;font-size:12px;line-height:1.45;padding:10p
   <h2>통신 기록</h2>
   <pre id="log" tabindex="0"></pre>
 </main>
-<script src="sc4-core.js?v=0.2.1"></script>
+<script src="sc4-core.js?v=0.2.2"></script>
 <script>
 "use strict";
-// 규격: BLE_PROTOCOL.md, 계획 v1.6. 보낼 수 있는 명령은 아래 CMD 다섯 개뿐이다.
-const VERSION = "0.2.1";
+// 규격: BLE_PROTOCOL.md, 계획 v1.6.2. 보낼 수 있는 명령은 아래 CMD 다섯 개뿐이다.
+const VERSION = "0.2.2";
 const uuid = n => `5034000${n}-2065-6964-6461-63676e697773`;
 const $ = id => document.getElementById(id);
 const { hex, bytes, check } = Sc4;
@@ -149,31 +149,36 @@ function paint() {
 }
 const WHY = {
   launch_angle_flagged: "발사각이 대체값일 수 있어요", input_suspect: "거리와 최고점도 그 영향을 받았을 수 있어요", launch_direction_at_limit: "방향이 측정 한계(±11.1°) 근처예요",
-  direction_outside_observed_range: "방향이 지금까지 본 범위를 벗어났어요", non_finite_value: "숫자가 아닌 값이 있어요", out_of_range: "0이거나 불가능한 값이 있어요",
+  direction_outside_observed_range: "방향이 지금까지 본 범위를 벗어났어요", non_finite_value: "숫자가 아닌 값이 있어요", out_of_range: "불가능한 값이 있어 비웠어요",
+  outside_provisional_range: "보통 범위를 벗어난 값이 있어요", zero_speed_reported: "속도가 0으로 와서 비웠어요", zero_spin_unverified: "스핀이 0으로 왔어요. 실제 0인지 확인되지 않았어요",
 };
 const LABEL = [["ball_speed_mps", "볼스피드"], ["club_speed_mps", "헤드스피드"], ["carry_m", "캐리"], ["total_m", "총거리"], ["launch_angle_deg", "발사각"],
   ["launch_direction_deg", "방향(부호 미확인)"], ["apex_m", "최고점"], ["spin_rpm", "스핀"], ["spin_axis_deg", "스핀축(부호 미확인)"]];
 const DIAG = [["attack_angle_deg", "어택앵글"], ["club_path_deg", "클럽패스"], ["side_spin_rpm", "사이드스핀"], ["backspin_rpm", "백스핀"]];
 const cell = m => ([k, name]) => `<div><dt>${name}</dt><dd>${m[k].value == null ? "없음" : `${m[k].value.toFixed(m[k].unit === "rpm" ? 0 : 1)}<small> ${m[k].unit === "deg" ? "°" : m[k].unit}</small>`}</dd></div>`;
 const marks = {}, cards = {};
-function card(key, e) {
+function card(row) {
+  const { key, event: e } = row;
+  if (cards[key]) return;
   n[e.event_type]++;
   const m = e.metrics, speed = e.event_type === "speed", why = new Set(Object.values(m).flatMap(x => x.reason_codes).filter(c => WHY[c]));
   const el = cards[key] = document.createElement("article");
   el.dataset.id = key;
   el.innerHTML = `<header><span>${speed ? "스윙 스피드" : "샷"} · ${CLUBS[e.device_club_code] ?? e.device_club_code}</span><span>${e.device_time.slice(11)}</span></header>
-    <p class="flag" data-held hidden>같은 샷 번호로 다른 내용이 왔어요. 모두 보관하고 집계에서 뺐어요.</p>
+    <p class="flag" data-held hidden></p>
     <dl>${(speed ? [LABEL[1]] : LABEL).map(cell(m)).join("")}</dl>
     ${[...why].map(c => `<p class="flag">${WHY[c]}</p>`).join("")}
     ${speed ? "" : `<details><summary>개발 진단 (검증 안 된 값)</summary><dl>${DIAG.map(cell(m)).join("")}</dl></details>`}
     <p class="sub">본체 표시와 비교하면?</p><div class="row"><button data-k="match" data-v="same">같음</button><button data-k="match" data-v="different">다름</button></div>
     ${speed ? "" : `<p class="sub">실제로 날아간 방향은?</p><div class="row"><button data-k="side" data-v="left">왼쪽</button><button data-k="side" data-v="center">가운데</button><button data-k="side" data-v="right">오른쪽</button></div>`}`;
   $("shots").prepend(el);
-  if (e.assembly_status === "conflict") hold(key, e);
+  if (row.review) hold(row);
 }
-function hold(key, e) {
-  n[e.event_type]--;
-  cards[key].classList.add("held"); cards[key].querySelector("[data-held]").hidden = false;
+function hold({ key, event, review }) {
+  n[event.event_type]--;
+  const p = cards[key].querySelector("[data-held]");
+  p.textContent = review.why === "packet_conflict" ? "같은 샷 번호로 다른 내용이 왔어요. 모두 보관하고 집계에서 뺐어요." : "다시 확인해 보니 온전한 샷인지 알 수 없어요. 기록은 남기고 집계에서 뺐어요.";
+  cards[key].classList.add("held"); p.hidden = false;
 }
 function mark({ id, k, v }) {
   (marks[id] ??= {})[k] = v;
@@ -188,19 +193,20 @@ document.querySelectorAll("[data-miss]").forEach(b => b.onclick = () => { n[b.da
 
 /* ---------- 조립: 실시간 수신과 새로고침 복구가 같은 경로를 쓴다 ---------- */
 let saved = new Map();
+const confirmed = new Set();
 const refOf = id => `log-${id}`, idOf = ref => +ref.slice(4);
 const keyOf = a => String(Math.min(...Sc4.refs(a).map(idOf))); // 복구해도 같은 이벤트가 되게 하는 키. 장비 재전송 판정과는 별개다
 const nextIndex = (kind, sid) => 1 + Math.max(0, ...[...saved.values()].filter(x => x.event.session_id === sid).map(x => x.event[kind + "_index"] ?? 0));
 const holds = []; // 원본은 있지만 정상 이벤트로 내지 않은 조립
 const keep = (why, a, extra) => holds.push({ why, raw_refs: Sc4.refs(a), ...extra });
-const connect = id => ({ id, asm: new Sc4.Assembler(), inbox: Promise.resolve(), writes: Promise.resolve(), waiting: {}, linked: false, closing: false, broken: false, armed: false, seen2: false });
+const connect = (id, prev) => ({ id, asm: new Sc4.Assembler(prev?.asm), inbox: Promise.resolve(), writes: Promise.resolve(), waiting: {}, linked: false, closing: false, broken: false, armed: false, seen2: false });
 function closeOpen(l) { const a = l.asm.close(); if (a?.status === "incomplete") { n.incomplete++; keep("incomplete", a); } paint(); }
-async function retract(row) {
-  const e = row.event;
-  if (e.assembly_status === "conflict") return;
-  e.assembly_status = "conflict"; e.reason_codes = ["packet_conflict"];
+/** 이벤트와 ID는 그대로 두고 판정 이력만 붙여 정상 집계에서 뺀다. */
+async function retract(row, why) {
+  if (row.review) return;
+  row.review = { why, decoder: Sc4.ALGORITHM, at: new Date().toISOString() };
   await tx("events", "readwrite", s => s.put(row));
-  hold(row.key, e);
+  if (cards[row.key]) hold(row);
 }
 async function take(l, rec) {
   const p = Sc4.decodeShot(bytes(rec.hex));
@@ -210,34 +216,33 @@ async function take(l, rec) {
   if (["duplicate", "repeat", "late"].includes(r.type)) n[r.type]++;
   if (r.type === "conflict" && !a.counted) { a.counted = true; n.conflict++; }
   if (r.type === "held") { n.held++; keep("generation_ambiguous", a); }
-  if (r.retract && saved.has(a.key)) await retract(saved.get(a.key));
+  if (r.retract && saved.has(a.key)) await retract(saved.get(a.key), "packet_conflict");
   if (r.type === "complete") {
-    const key = a.key = keyOf(a), raws = Sc4.raws(a);
+    const key = a.key = keyOf(a), raws = Sc4.raws(a), sid = rec.session ?? "00000000-0000-4000-8000-000000000000"; // v0.1 기록에는 세션이 없다
     let row = saved.get(key);
-    if (!row) {
-      const sid = rec.session ?? "00000000-0000-4000-8000-000000000000"; // v0.1 기록에는 세션이 없다
-      // device_id는 장비가 하나뿐인 시험용 고정값. 제품은 장비별 로컬 불투명 ID를 써야 한다
-      const { event, quarantine } = Sc4.toEvent(a, { uuid: () => crypto.randomUUID(), next: k => nextIndex(k, sid), session_id: sid, device_id: "local-sc4pro",
-        connection_id: l.id, received_at: new Date(rec.t).toISOString(), source: "device_live" });
-      r.quarantine = quarantine;
-      if (event) {
-        const twins = [...saved.values()].filter(x => +x.key < +key && ["device_time", "device_index", "device_mode"].every(k => x.event[k] === event[k]));
-        r.verdict = Sc4.compare(raws, twins.map(x => x.raws));
-        if (r.verdict === "new") { row = { key, raws, event }; await tx("events", "readwrite", s => s.add(row)); saved.set(key, row); }
-        else {
-          keep(r.verdict === "repeat" ? "received_again" : "same_key_conflict", a, { candidates: twins.map(x => x.event.event_id) });
-          if (r.verdict === "repeat") n.again++; else { n.conflict++; for (const x of twins) await retract(x); }
-        }
-      } else { n.quarantine++; keep(quarantine.join(), a); }
-    }
-    if (row) card(key, row.event);
+    // device_id는 장비가 하나뿐인 시험용 고정값. 제품은 장비별 로컬 불투명 ID를 써야 한다
+    const { event, quarantine } = Sc4.toEvent(a, { uuid: () => crypto.randomUUID(), next: k => nextIndex(k, sid), session_id: sid, device_id: "local-sc4pro",
+      connection_id: l.id, received_at: new Date(rec.t).toISOString(), source: "device_live" });
+    r.quarantine = quarantine;
+    if (event) {
+      const twins = [...saved.values()].filter(x => +x.key < +key && ["device_time", "device_index", "device_mode"].every(k => x.event[k] === event[k]));
+      r.verdict = Sc4.compare(raws, twins.map(x => x.raws));
+      if (r.verdict === "new") {
+        if (!row) { row = { key, raws, decoder: Sc4.ALGORITHM, event }; await tx("events", "readwrite", s => s.add(row)); saved.set(key, row); }
+        confirmed.add(key); // 이번 실행에서 원본만으로 다시 정상 판정됨
+        card(row);
+      } else {
+        keep(r.verdict === "repeat" ? "received_again" : "same_key_conflict", a, { candidates: twins.map(x => x.event.event_id) });
+        if (r.verdict === "repeat") n.again++; else { n.conflict++; for (const x of twins) await retract(x, "packet_conflict"); }
+      }
+    } else { n.quarantine++; keep(quarantine.join(), a); }
   }
   paint();
   return r;
 }
 
 /* ---------- 연결 ---------- */
-let device;
+let device, restored; // restored = 새로고침 전 마지막 연결. 거기서 끊긴 샷의 조각이 올 수 있다
 const live = l => l === L; // 끝난 연결의 늦은 작업이 지금 화면을 바꾸지 못하게 한다
 function fail(e, l = L) {
   const m = e?.message || String(e);
@@ -322,7 +327,7 @@ async function onFrame(l, f, at, mono) {
 }
 
 async function link() {
-  const l = L = connect(crypto.randomUUID());
+  const l = L = connect(crypto.randomUUID(), L ?? restored);
   state("", "연결 중", "");
   const server = await device.gatt.connect();
   const svc = await server.getPrimaryService(uuid(1));
@@ -399,8 +404,9 @@ $("mode").onchange = $("club").onchange = guard(async () => {
 
 /* ---------- 내보내기 ---------- */
 async function report() {
+  const rows = [...saved.values()];
   return JSON.stringify({ tool: "sc4-web-poc", version: VERSION, decoder: Sc4.ALGORITHM, exported_at: new Date().toISOString(), browser: navigator.userAgent,
-    counts: { ...n, max_ack_ms: maxAck }, marks, events: [...saved.values()].map(x => x.event), holds, log: await readLog() }, null, 1);
+    counts: { ...n, max_ack_ms: maxAck }, marks, events: rows.filter(x => !x.review).map(x => x.event), withheld: rows.filter(x => x.review).map(({ event, review, decoder }) => ({ review, decoder, event })), holds, log: await readLog() }, null, 1);
 }
 $("save").onclick = guard(async () => {
   const a = document.createElement("a"), d = new Date();
@@ -429,10 +435,10 @@ $("clear").onclick = async e => {
     for (const row of saved.values()) if (typeof row.event.raw_refs[0] === "number") row.event.raw_refs = row.event.raw_refs.map(refOf); // v0.2.0 형식
     const before = saved.size, rows = await readLog(), raw = new Map(rows.map(r => [refOf(r.id), r.hex]));
     for (const row of saved.values()) row.raws ??= row.event.raw_refs.map(x => raw.get(x));
-    let l = connect(null);
+    let l = connect(null), changed = 0;
     for (const r of rows) {
       show(r);
-      if (r.event === "connected" || (r.conn && r.conn !== l.id)) { closeOpen(l); l = connect(r.conn ?? null); }
+      if (r.event === "connected" || (r.conn && r.conn !== l.id)) { closeOpen(l); l = connect(r.conn ?? null, l); }
       if (r.dir === "RX") {
         if (r.hex.includes("(")) continue;
         const f = bytes(r.hex);
@@ -442,8 +448,15 @@ $("clear").onclick = async e => {
       else if (r.event === "silent_detection") n.silent++;
       else if (/^(disconnected|connection_lost)$/.test(r.event)) closeOpen(l);
     }
-    closeOpen(l);
-    if (saved.size > before) $("msg").textContent = `저장 전에 끊긴 샷 ${saved.size - before}개를 원본에서 복구했어요.`;
+    closeOpen(l); restored = l;
+    // 이전 버전이 저장했지만 지금 규칙으로는 정상이라고 할 수 없는 이벤트
+    for (const row of saved.values()) {
+      if (row.event.assembly_status === "conflict") await retract(row, "packet_conflict"); // v0.2.1까지의 충돌 표시
+      else if (!confirmed.has(row.key) && !row.review) { changed++; await retract(row, "reassembly_not_confirmed"); }
+      card(row);
+    }
+    if (changed) $("msg").textContent = `이전 버전이 저장한 샷 ${changed}개는 온전한지 확인되지 않아 집계에서 뺐어요. 기록은 그대로 있어요.`;
+    else if (saved.size > before) $("msg").textContent = `저장 전에 끊긴 샷 ${saved.size - before}개를 원본에서 복구했어요.`;
   } catch (e) { problem = "이 브라우저에 기록을 저장할 수 없어요. 시크릿 모드가 아닌 창에서 열고, 같은 페이지의 다른 탭은 닫아 주세요."; }
   if (!problem && !window.isSecureContext) problem = "HTTPS 주소로 열어야 블루투스를 쓸 수 있어요.";
   else if (!problem && !navigator.bluetooth) problem = "이 브라우저는 블루투스 연결을 지원하지 않아요. 안드로이드나 PC의 크롬으로 열어 주세요.";
