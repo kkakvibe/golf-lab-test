@@ -78,7 +78,7 @@ pre{background:#141517;color:#dfe2e6;font-size:12px;line-height:1.45;padding:10p
 <script>
 "use strict";
 // 규격: BLE_PROTOCOL.md, 계획 v1.6.2. 보낼 수 있는 명령은 아래 CMD 다섯 개뿐이다.
-const VERSION = "0.2.3";
+const VERSION = "0.2.4";
 const uuid = n => `5034000${n}-2065-6964-6461-63676e697773`;
 const $ = id => document.getElementById(id);
 const { hex, bytes, check } = Sc4;
@@ -199,7 +199,14 @@ const keyOf = a => String(Math.min(...Sc4.refs(a).map(idOf))); // 복구해도 �
 const nextIndex = (kind, sid) => 1 + Math.max(0, ...[...saved.values()].filter(x => x.event.session_id === sid).map(x => x.event[kind + "_index"] ?? 0));
 const holds = []; // 원본은 있지만 정상 이벤트로 내지 않은 조립
 const keep = (why, a, extra) => holds.push({ why, raw_refs: Sc4.refs(a), ...extra });
-const connect = (id, prev) => ({ id, asm: new Sc4.Assembler(prev?.asm), inbox: Promise.resolve(), writes: Promise.resolve(), waiting: {}, linked: false, closing: false, broken: false, armed: false, seen2: false });
+const links = [], RECENT = 12 * 3600e3;
+/** at: 마지막으로 조각을 받은 시각. 모든 연결을 비교하면 미완성 샷 하나 때문에 그 번호의 샷이 영원히 보류된다.
+ *  shortcut: 12시간은 장비 규칙이 아닌 임시 기준, 실기기에서 재접속 뒤 index와 재수신을 확인하면 바꾼다 */
+function connect(id, at = Date.now()) {
+  const l = { id, at, asm: new Sc4.Assembler(links.filter(x => at - x.at < RECENT).flatMap(x => x.asm.all)), inbox: Promise.resolve(), writes: Promise.resolve(), waiting: {}, linked: false, closing: false, broken: false, armed: false, seen2: false };
+  links.push(l);
+  return l;
+}
 function closeOpen(l) { const a = l.asm.close(); if (a?.status === "incomplete") { n.incomplete++; keep("incomplete", a); } paint(); }
 /** 이벤트와 ID는 그대로 두고 판정 이력만 붙여 정상 집계에서 뺀다. */
 async function retract(row, why) {
@@ -211,6 +218,7 @@ async function retract(row, why) {
 async function take(l, rec) {
   const p = Sc4.decodeShot(bytes(rec.hex));
   if (!p) return null;
+  l.at = rec.t;
   const r = l.asm.feed(p, rec.hex, refOf(rec.id)), a = r.assembly;
   if (r.closed?.status === "incomplete") { n.incomplete++; keep("incomplete", r.closed); }
   if (["duplicate", "repeat", "late"].includes(r.type)) n[r.type]++;
@@ -242,7 +250,7 @@ async function take(l, rec) {
 }
 
 /* ---------- 연결 ---------- */
-let device, restored; // restored = 새로고침 전 마지막 연결. 거기서 끊긴 샷의 조각이 올 수 있다
+let device;
 const live = l => l === L; // 끝난 연결의 늦은 작업이 지금 화면을 바꾸지 못하게 한다
 function fail(e, l = L) {
   const m = e?.message || String(e);
@@ -327,7 +335,7 @@ async function onFrame(l, f, at, mono) {
 }
 
 async function link() {
-  const l = L = connect(crypto.randomUUID(), L ?? restored);
+  const l = L = connect(crypto.randomUUID());
   state("", "연결 중", "");
   const server = await device.gatt.connect();
   const svc = await server.getPrimaryService(uuid(1));
@@ -435,10 +443,10 @@ $("clear").onclick = async e => {
     for (const row of saved.values()) if (typeof row.event.raw_refs[0] === "number") row.event.raw_refs = row.event.raw_refs.map(refOf); // v0.2.0 형식
     const before = saved.size, rows = await readLog(), raw = new Map(rows.map(r => [refOf(r.id), r.hex]));
     for (const row of saved.values()) row.raws ??= row.event.raw_refs.map(x => raw.get(x));
-    let l = connect(null), changed = 0;
+    let l = connect(null, 0), changed = 0;
     for (const r of rows) {
       show(r);
-      if (r.event === "connected" || (r.conn && r.conn !== l.id)) { closeOpen(l); l = connect(r.conn ?? null, l); }
+      if (r.event === "connected" || (r.conn && r.conn !== l.id)) { closeOpen(l); l = connect(r.conn ?? null, r.t); }
       if (r.dir === "RX") {
         if (r.hex.includes("(")) continue;
         const f = bytes(r.hex);
@@ -448,7 +456,7 @@ $("clear").onclick = async e => {
       else if (r.event === "silent_detection") n.silent++;
       else if (/^(disconnected|connection_lost)$/.test(r.event)) closeOpen(l);
     }
-    closeOpen(l); restored = l;
+    closeOpen(l);
     // 이전 버전이 저장했지만 지금 규칙으로는 정상이라고 할 수 없는 이벤트
     for (const row of saved.values()) {
       if (row.event.assembly_status === "conflict") await retract(row, "packet_conflict"); // v0.2.1까지의 충돌 표시

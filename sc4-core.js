@@ -2,7 +2,7 @@
 // SC4 PRO 수신 해석: 프레임 검사 → 6조각 조립 → 공통 스키마 v0.2 이벤트.
 // 규격: research/sc4-protocol/BLE_PROTOCOL.md, 계획 v1.6.2 docs/04 §2. 장비로 보내는 코드는 없다.
 const Sc4 = (() => {
-  const ALGORITHM = "sc4-core/0.2.2";
+  const ALGORITHM = "sc4-core/0.2.3";
   const EDGE = [Math.fround(11.099), Math.fround(11.101)]; // 방향 경계 11.1° ±0.001°, 장비 값과 같은 float32 정밀도
   const PART = {
     1: "year:B month:B day:B hour:B minute:B second:B mode:B club:B loft:f unit:B", 2: "pressure:f temperature:f ball_speed:f",
@@ -36,6 +36,7 @@ const Sc4 = (() => {
    * 같은 index가 다시 쓰일 수 있어 index마다 세대(조립) 이력을 남긴다. seq 2~6에는 시각이 없으므로
    * 어느 세대의 조각인지 가를 수 없으면 추측하지 않고 held로 발행을 막는다.
    * 같은 index의 앞 세대가 온전히 완성되지 않았으면 그 빠진 조각이 뒤늦게 섞일 수 있어 새 세대도 held다.
+   * 앞 연결들에도 같은 기준을 쓴다.
    *
    * feed 결과 type
    *   opened/added 진행 중, complete 발행 가능, held 6조각이 모였지만 세대가 모호함
@@ -45,11 +46,8 @@ const Sc4 = (() => {
    * closed: 새 샷 때문에 닫힌 조립. retract: 이미 발행했다면 집계에서 빼야 하는 조립
    */
   class Assembler {
-    /** prev: 바로 앞 연결의 조립기. 거기서 미완성으로 끝난 샷의 조각이 재접속 뒤에 올 수 있다 */
-    constructor(prev) {
-      this.gens = new Map(); this.open = null;
-      this.unfinished = prev ? prev.all.filter(a => a.status === "incomplete") : [];
-    }
+    /** past: 앞 연결들의 조립 목록(all). 그 조각이 재접속 뒤에 올 수 있다. 얼마나 거슬러 볼지는 부르는 쪽이 정한다 */
+    constructor(past = []) { this.gens = new Map(); this.open = null; this.past = past; }
     get all() { return [...this.gens.values()].flat(); }
     /** 남은 미완성 조립을 닫는다(새 샷, 끊김, 시험 종료). */
     close() {
@@ -60,8 +58,7 @@ const Sc4 = (() => {
     }
     #start({ index, ...data }) {
       const closed = this.close(), gens = this.gens.get(index) ?? [];
-      const sameShot = g => g.parts[1] && time(g.parts[1].data) === time(data);
-      const ambiguous = data.seq !== 1 || gens.some(g => g.status !== "complete") || this.unfinished.some(g => g.index === index && !sameShot(g));
+      const ambiguous = data.seq !== 1 || gens.some(g => g.status !== "complete");
       const a = { index, parts: {}, conflicts: [], repeats: [], ambiguous, status: "open" };
       // 새 seq 1보다 먼저 와서 앞 세대의 충돌로 보관된 조각은 이 세대의 것일 수 있다
       for (const c of gens.at(-1)?.conflicts ?? []) {
@@ -72,6 +69,18 @@ const Sc4 = (() => {
       this.gens.set(index, [...gens, a]);
       this.open = a;
       return closed;
+    }
+    /** 앞 연결들의 같은 index 샷 때문에 조각의 출처를 확신할 수 없는지. */
+    #doubtful(a) {
+      const speed = g => g.parts[1]?.data.mode === 255;
+      return this.past.some(g => {
+        if (g.index !== a.index) return false;
+        const same = s => g.parts[s]?.raw === a.parts[s].raw, seqs = Object.keys(a.parts);
+        if (g.parts[1] && time(g.parts[1].data) === time(a.parts[1].data)) // 같은 샷의 재수신. 앞에서 완성됐다면 비교는 compare가 맡는다
+          return g.status !== "complete" && seqs.some(s => g.parts[s] && !same(s));
+        // 스피드 스윙끼리의 seq 4~6은 지표로 쓰지 않고 대부분 같은 값이라 겹쳐도 결과가 달라지지 않는다
+        return g.status !== "complete" || seqs.some(s => same(s) && !(s > 3 && speed(g) && speed(a)));
+      });
     }
     feed(data, raw, ref) {
       const { index, seq } = data, gens = this.gens.get(index) ?? [], last = gens.at(-1), part = { seq, raw, ref, data };
@@ -104,7 +113,7 @@ const Sc4 = (() => {
       a.parts[seq] = part;
       if (mask(a) !== 63) return { type, assembly: a, closed };
       this.open = null;
-      if (a.status === "open") a.status = a.ambiguous ? "held" : "complete";
+      if (a.status === "open") a.status = a.ambiguous || this.#doubtful(a) ? "held" : "complete";
       return { type: a.status, assembly: a, closed };
     }
   }
