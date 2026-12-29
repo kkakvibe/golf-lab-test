@@ -74,11 +74,11 @@ pre{background:#141517;color:#dfe2e6;font-size:12px;line-height:1.45;padding:10p
   <h2>통신 기록</h2>
   <pre id="log" tabindex="0"></pre>
 </main>
-<script src="sc4-core.js?v=0.2.0"></script>
+<script src="sc4-core.js?v=0.2.1"></script>
 <script>
 "use strict";
 // 규격: BLE_PROTOCOL.md, 계획 v1.6. 보낼 수 있는 명령은 아래 CMD 다섯 개뿐이다.
-const VERSION = "0.2.0";
+const VERSION = "0.2.1";
 const uuid = n => `5034000${n}-2065-6964-6461-63676e697773`;
 const $ = id => document.getElementById(id);
 const { hex, bytes, check } = Sc4;
@@ -117,9 +117,8 @@ const tx = (store, mode, run) => new Promise((ok, no) => {
   t.oncomplete = () => ok(q.result); t.onerror = t.onabort = () => no(t.error);
 });
 const session = crypto.randomUUID();
-let connection = null;
-async function put(e) {
-  const rec = { t: Date.now(), mono: performance.now(), session, conn: connection, ...e };
+async function put(e, conn = L?.id ?? null) {
+  const rec = { t: Date.now(), mono: performance.now(), session, conn, ...e };
   const id = await tx("log", "readwrite", s => s.add(rec));
   show(rec);
   return { ...rec, id };
@@ -136,14 +135,15 @@ function show(r) {
 /* ---------- 화면 ---------- */
 const CLUBS = "W1 W3 W4 W5 W6 W7 U3 U4 U5 U6 U7 I3 I4 I5 I6 I7 I8 I9 PW GW SW LW".split(" ");
 $("club").innerHTML = CLUBS.map((c, i) => `<option value="${i}"${c === "I7" ? " selected" : ""}>${c}</option>`).join("");
-const n = { shot: 0, speed: 0, incomplete: 0, duplicate: 0, conflict: 0, late: 0, quarantine: 0, bad: 0, silent: 0, device_only: 0, none: 0 };
-let maxAck = 0, asm = new Sc4.Assembler();
+const n = { shot: 0, speed: 0, incomplete: 0, duplicate: 0, conflict: 0, late: 0, repeat: 0, again: 0, held: 0, quarantine: 0, bad: 0, silent: 0, device_only: 0, none: 0 };
+let maxAck = 0, L = null; // L = 지금 연결. 조립기와 대기열은 모두 연결에 속한다
 function state(s, big, hint) { $("state").dataset.s = s; $("big").textContent = big; $("hint").textContent = hint || ""; }
 function paint() {
-  const m = asm.open ? Sc4.mask(asm.open) : 0;
+  const m = L?.asm.open ? Sc4.mask(L.asm.open) : 0;
   [...$("dots").children].forEach((d, i) => d.classList.toggle("on", !!(m >> i & 1)));
   $("counts").innerHTML = Object.entries({
     "일반 샷": n.shot, "스피드": n.speed, "미완성": n.incomplete, "재전송": n.duplicate, "충돌": n.conflict, "늦은 조각": n.late,
+    "끝난 샷 조각": n.repeat, "다시 받은 샷": n.again, "세대 불명": n.held,
     "해석 보류": n.quarantine, "깨진 신호": n.bad, "감지 후 무응답": n.silent, "본체만 표시": n.device_only, "둘 다 미인식": n.none, "최대 응답 ms": maxAck,
   }).map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("");
 }
@@ -162,7 +162,7 @@ function card(key, e) {
   const el = cards[key] = document.createElement("article");
   el.dataset.id = key;
   el.innerHTML = `<header><span>${speed ? "스윙 스피드" : "샷"} · ${CLUBS[e.device_club_code] ?? e.device_club_code}</span><span>${e.device_time.slice(11)}</span></header>
-    <p class="flag" data-held hidden>같은 샷 번호로 다른 내용이 왔어요. 둘 다 보관하고 집계에서 뺐어요.</p>
+    <p class="flag" data-held hidden>같은 샷 번호로 다른 내용이 왔어요. 모두 보관하고 집계에서 뺐어요.</p>
     <dl>${(speed ? [LABEL[1]] : LABEL).map(cell(m)).join("")}</dl>
     ${[...why].map(c => `<p class="flag">${WHY[c]}</p>`).join("")}
     ${speed ? "" : `<details><summary>개발 진단 (검증 안 된 값)</summary><dl>${DIAG.map(cell(m)).join("")}</dl></details>`}
@@ -188,169 +188,189 @@ document.querySelectorAll("[data-miss]").forEach(b => b.onclick = () => { n[b.da
 
 /* ---------- 조립: 실시간 수신과 새로고침 복구가 같은 경로를 쓴다 ---------- */
 let saved = new Map();
-const keyOf = a => String(Math.min(...Sc4.refs(a)));
+const refOf = id => `log-${id}`, idOf = ref => +ref.slice(4);
+const keyOf = a => String(Math.min(...Sc4.refs(a).map(idOf))); // 복구해도 같은 이벤트가 되게 하는 키. 장비 재전송 판정과는 별개다
 const nextIndex = (kind, sid) => 1 + Math.max(0, ...[...saved.values()].filter(x => x.event.session_id === sid).map(x => x.event[kind + "_index"] ?? 0));
-function closeOpen() { if (asm.close()?.status === "incomplete") n.incomplete++; paint(); }
-async function take(rec) {
+const holds = []; // 원본은 있지만 정상 이벤트로 내지 않은 조립
+const keep = (why, a, extra) => holds.push({ why, raw_refs: Sc4.refs(a), ...extra });
+const connect = id => ({ id, asm: new Sc4.Assembler(), inbox: Promise.resolve(), writes: Promise.resolve(), waiting: {}, linked: false, closing: false, broken: false, armed: false, seen2: false });
+function closeOpen(l) { const a = l.asm.close(); if (a?.status === "incomplete") { n.incomplete++; keep("incomplete", a); } paint(); }
+async function retract(row) {
+  const e = row.event;
+  if (e.assembly_status === "conflict") return;
+  e.assembly_status = "conflict"; e.reason_codes = ["packet_conflict"];
+  await tx("events", "readwrite", s => s.put(row));
+  hold(row.key, e);
+}
+async function take(l, rec) {
   const p = Sc4.decodeShot(bytes(rec.hex));
   if (!p) return null;
-  const r = asm.feed(p, rec.hex, rec.id);
-  if (r.closed?.status === "incomplete") n.incomplete++;
-  if (r.type === "duplicate" || r.type === "late") n[r.type]++;
-  if (r.type === "conflict" && !r.assembly.counted) { r.assembly.counted = true; n.conflict++; }
-  if (r.held && saved.has(r.held.key)) {
-    const row = saved.get(r.held.key), e = row.event;
-    if (e.assembly_status !== "conflict") {
-      e.assembly_status = "conflict"; e.reason_codes = ["packet_conflict"];
-      await tx("events", "readwrite", s => s.put(row));
-      hold(row.key, e);
-    }
-  }
+  const r = l.asm.feed(p, rec.hex, refOf(rec.id)), a = r.assembly;
+  if (r.closed?.status === "incomplete") { n.incomplete++; keep("incomplete", r.closed); }
+  if (["duplicate", "repeat", "late"].includes(r.type)) n[r.type]++;
+  if (r.type === "conflict" && !a.counted) { a.counted = true; n.conflict++; }
+  if (r.type === "held") { n.held++; keep("generation_ambiguous", a); }
+  if (r.retract && saved.has(a.key)) await retract(saved.get(a.key));
   if (r.type === "complete") {
-    const key = r.assembly.key = keyOf(r.assembly);
-    let row = saved.get(key), quarantine = [];
+    const key = a.key = keyOf(a), raws = Sc4.raws(a);
+    let row = saved.get(key);
     if (!row) {
       const sid = rec.session ?? "00000000-0000-4000-8000-000000000000"; // v0.1 기록에는 세션이 없다
-      const out = Sc4.toEvent(r.assembly, { uuid: () => crypto.randomUUID(), next: k => nextIndex(k, sid), session_id: sid, device_id: "local-sc4pro",
-        connection_id: rec.conn ?? null, received_at: new Date(rec.t).toISOString(), source: "device_live" });
-      quarantine = out.quarantine;
-      if (out.event) { row = { key, event: out.event }; await tx("events", "readwrite", s => s.add(row)); saved.set(key, row); }
+      // device_id는 장비가 하나뿐인 시험용 고정값. 제품은 장비별 로컬 불투명 ID를 써야 한다
+      const { event, quarantine } = Sc4.toEvent(a, { uuid: () => crypto.randomUUID(), next: k => nextIndex(k, sid), session_id: sid, device_id: "local-sc4pro",
+        connection_id: l.id, received_at: new Date(rec.t).toISOString(), source: "device_live" });
+      r.quarantine = quarantine;
+      if (event) {
+        const twins = [...saved.values()].filter(x => +x.key < +key && ["device_time", "device_index", "device_mode"].every(k => x.event[k] === event[k]));
+        r.verdict = Sc4.compare(raws, twins.map(x => x.raws));
+        if (r.verdict === "new") { row = { key, raws, event }; await tx("events", "readwrite", s => s.add(row)); saved.set(key, row); }
+        else {
+          keep(r.verdict === "repeat" ? "received_again" : "same_key_conflict", a, { candidates: twins.map(x => x.event.event_id) });
+          if (r.verdict === "repeat") n.again++; else { n.conflict++; for (const x of twins) await retract(x); }
+        }
+      } else { n.quarantine++; keep(quarantine.join(), a); }
     }
     if (row) card(key, row.event);
-    else { n.quarantine++; r.quarantine = quarantine; }
   }
   paint();
   return r;
 }
+
 /* ---------- 연결 ---------- */
-let device, txChar, linked = false, closing = false, broken = false, armed = false, seen2 = false, writes = Promise.resolve(), inbox = Promise.resolve(), stall;
-const waiting = {};
-function fail(e) {
+let device;
+const live = l => l === L; // 끝난 연결의 늦은 작업이 지금 화면을 바꾸지 못하게 한다
+function fail(e, l = L) {
   const m = e?.message || String(e);
-  state("error", "문제가 생겼어요", m); put({ event: "error", data: m }).catch(() => {});
+  if (live(l)) state("error", "문제가 생겼어요", m);
+  put({ event: "error", data: m }, l?.id ?? null).catch(() => {});
 }
-function send(f) {
-  const job = writes.then(async () => {
-    if (!linked || broken) throw new Error("연결이 끊겨 명령을 보내지 못했어요");
-    await txChar.writeValueWithResponse(f);
-    await put({ dir: "TX", hex: hex(f) });
+function send(l, f) {
+  const job = l.writes.then(async () => {
+    if (!l.linked || l.broken) throw new Error("연결이 끊겨 명령을 보내지 못했어요");
+    await l.tx.writeValueWithResponse(f);
+    await put({ dir: "TX", hex: hex(f) }, l.id);
   });
-  writes = job.catch(() => {});
+  l.writes = job.catch(() => {});
   return job;
 }
-async function request(f, name) {
+async function request(l, f, name) {
   const k = String.fromCharCode(f[1]);
   let timer;
-  const reply = new Promise((ok, no) => { waiting[k] = ok; timer = setTimeout(() => no(new Error(`${name} 응답이 없어요`)), 4000); });
+  const reply = new Promise((ok, no) => { l.waiting[k] = ok; timer = setTimeout(() => no(new Error(`${name} 응답이 없어요`)), 4000); });
   reply.catch(() => {});
   try {
-    await send(f);
+    await send(l, f);
     const body = await reply;
     if (body[0] !== 1) throw new Error(`${name} 거부됨 (코드 ${body[0]})`);
     return body;
-  } finally { clearTimeout(timer); delete waiting[k]; }
+  } finally { clearTimeout(timer); delete l.waiting[k]; }
 }
-async function arm() {
-  const before = asm.open;
-  state("", "준비 중", "본체에 측정 준비를 보내고 있어요.");
-  await request(CMD.ready(), "측정 준비");
-  armed = true;
-  if (asm.open === before) state("ready", "치세요", "측정 준비를 보냈어요."); // 응답을 기다리는 사이 새 샷이 오면 덮지 않는다
+async function arm(l) {
+  const before = l.asm.open;
+  if (live(l)) state("", "준비 중", "본체에 측정 준비를 보내고 있어요.");
+  await request(l, CMD.ready(), "측정 준비");
+  l.armed = true;
+  if (live(l) && l.asm.open === before) state("ready", "치세요", "측정 준비를 보냈어요."); // 응답을 기다리는 사이 새 샷이 오면 덮지 않는다
 }
-async function setup() { await request(CMD.setup(+$("mode").value, +$("club").value), "모드·클럽 설정"); }
+const setup = l => request(l, CMD.setup(+$("mode").value, +$("club").value), "모드·클럽 설정");
 
-async function onFrame(f, at, mono) {
-  if (broken) return;
-  const good = check(f), kind = String.fromCharCode(f[1]);
+async function onFrame(l, f, at, mono) {
+  if (l.broken) return;
+  const good = check(f), kind = String.fromCharCode(f[1]), say = (...x) => live(l) && state(...x);
   let rec;
   try {
     // 시각 응답에는 시리얼이 들어 있어 내용을 남기지 않는다
-    rec = await put({ t: at, mono, dir: "RX", hex: good && kind === "t" ? hex(f.slice(0, 3)) + "(가림)" : hex(f) });
+    rec = await put({ t: at, mono, dir: "RX", hex: good && kind === "t" ? hex(f.slice(0, 3)) + "(가림)" : hex(f) }, l.id);
   } catch (e) { // 저장하지 못한 조각은 수신 확인을 보내지 않고 연결을 끝낸다
-    broken = true; closing = false; device.gatt.disconnect();
-    state("error", "기록을 저장하지 못했어요", "저장하지 못한 샷은 수신 확인을 보내지 않았어요. 저장 공간을 확인해 주세요.");
+    l.broken = true; l.closing = false; if (live(l)) device.gatt.disconnect();
+    say("error", "기록을 저장하지 못했어요", "저장하지 못한 샷은 수신 확인을 보내지 않았어요. 저장 공간을 확인해 주세요.");
     return;
   }
   if (!good) { n.bad++; return paint(); }
   const body = f.slice(2, -2);
   if (kind === "s") {
     const p = Sc4.decodeShot(f);
-    if (!p) { n.bad++; paint(); return put({ event: "unknown_shot_part", data: rec.id }); }
-    await send(CMD.ack(p.index, p.seq)); // 원본 저장이 끝난 뒤에만 수신 확인
-    maxAck = Math.max(maxAck, Math.round(performance.now() - mono));
-    armed = seen2 = false;
-    clearTimeout(stall);
-    const r = await take(rec);
-    if (r.type === "complete" || (r.type === "conflict" && !asm.open)) {
-      if (r.quarantine) state("error", "해석을 보류했어요", `원본은 저장했어요 (${r.quarantine.join(", ")})`);
-      else if (r.type === "conflict") state("error", "샷 내용이 서로 달라요", "둘 다 보관하고 집계에서 뺐어요.");
-      else state("", "받았어요", "다음 샷은 측정 준비를 보낸 뒤 치세요.");
+    if (!p) { n.bad++; paint(); return put({ event: "unknown_shot_part", data: rec.id }, l.id); }
+    clearTimeout(l.stall);
+    l.armed = l.seen2 = false;
+    try {
+      await send(l, CMD.ack(p.index, p.seq)); // 원본 저장이 끝난 뒤에만 수신 확인
+      maxAck = Math.max(maxAck, Math.round(performance.now() - mono));
+    } catch (e) { if (l.linked) fail(e, l); } // 확인을 못 보냈어도 저장한 원본은 조립한다
+    const r = await take(l, rec), got = l.asm.open ? Object.keys(l.asm.open.parts).length : 0;
+    if (got) {
+      say("busy", "받는 중", `${got} / 6`);
+      l.stall = setTimeout(() => { say("error", "조각이 빠졌어요", "\"측정 준비 보내기\"를 누르고 다시 해 주세요."); put({ event: "stalled" }, l.id).catch(fail); }, 8000);
+    } else if (r.type === "complete" && r.verdict !== "conflict" && !r.quarantine?.length) {
+      say("", r.verdict === "repeat" ? "다시 받은 샷이에요" : "받았어요", r.verdict === "repeat" ? "이미 받은 샷과 같아서 집계에 넣지 않고 보관했어요." : "다음 샷은 측정 준비를 보낸 뒤 치세요.");
       // 응답을 기다리는 동안에도 다음 알림을 처리해야 하므로 await하지 않는다
-      if (r.type === "complete" && !r.quarantine && $("auto").checked) arm().catch(fail);
-    } else if (asm.open) {
-      const got = Object.keys(asm.open.parts).length;
-      state("busy", "받는 중", `${got} / 6`);
-      stall = setTimeout(() => { state("error", "조각이 빠졌어요", "\"측정 준비 보내기\"를 누르고 다시 해 주세요."); put({ event: "stalled" }).catch(fail); }, 8000);
-    }
+      if (l.linked && $("auto").checked) arm(l).catch(e => fail(e, l));
+    } else if (r.quarantine?.length) say("error", "해석을 보류했어요", `원본은 저장했어요 (${r.quarantine.join(", ")})`);
+    else if (r.type === "conflict" || r.type === "complete") say("error", "샷 내용이 서로 달라요", "모두 보관하고 집계에서 뺐어요.");
+    else if (r.type === "repeat" && p.seq === 6) {
+      say("", "끝난 샷이 다시 왔어요", "새 샷인지 알 수 없어 집계에 넣지 않고 보관했어요.");
+      if (l.linked && $("auto").checked) arm(l).catch(e => fail(e, l));
+    } else if (r.type === "held") say("error", "어느 샷인지 모호해요", "이전 샷의 조각이 섞였을 수 있어 보관만 했어요.");
   } else if (kind === "y") {
-    if (body[1] === 2) { seen2 = true; state("busy", "측정 중", "일반 샷은 결과까지 6초쯤 걸려요."); }
-    else if (body[1] === 1 && seen2) { // 감지 뒤 샷 조각 없이 대기로 돌아옴
-      seen2 = false; n.silent++; paint();
-      state(armed ? "ready" : "", armed ? "다시 치세요" : "준비 필요", "스윙은 감지됐지만 샷 데이터가 오지 않았어요.");
-      await put({ event: "silent_detection", data: { armed } });
+    if (body[1] === 2) { l.seen2 = true; say("busy", "측정 중", "일반 샷은 결과까지 6초쯤 걸려요."); }
+    else if (body[1] === 1 && l.seen2) { // 감지 뒤 샷 조각 없이 대기로 돌아옴
+      l.seen2 = false; n.silent++; paint();
+      say(l.armed ? "ready" : "", l.armed ? "다시 치세요" : "준비 필요", "스윙은 감지됐지만 샷 데이터가 오지 않았어요.");
+      await put({ event: "silent_detection", data: { armed: l.armed } }, l.id);
     }
-  } else waiting[kind]?.(body);
+  } else l.waiting[kind]?.(body);
 }
 
 async function link() {
-  closing = false;
+  const l = L = connect(crypto.randomUUID());
   state("", "연결 중", "");
   const server = await device.gatt.connect();
   const svc = await server.getPrimaryService(uuid(1));
-  txChar = await svc.getCharacteristic(uuid(2));
+  l.tx = await svc.getCharacteristic(uuid(2));
   const rx = await svc.getCharacteristic(uuid(3));
-  rx.oncharacteristicvaluechanged = e => {
+  rx.oncharacteristicvaluechanged = e => { // l은 알림이 온 시점의 연결로 고정된다
     const v = e.target.value, f = new Uint8Array(v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength)), at = Date.now(), mono = performance.now();
-    inbox = inbox.then(() => onFrame(f, at, mono)).catch(fail);
+    l.inbox = l.inbox.then(() => onFrame(l, f, at, mono)).catch(x => fail(x, l));
   };
-  connection = crypto.randomUUID(); broken = false; asm = new Sc4.Assembler();
+  l.linked = true;
+  await put({ event: "connected", data: VERSION }, l.id);
   await rx.startNotifications();
-  linked = true;
   buttons();
-  await put({ event: "connected", data: VERSION });
   navigator.wakeLock?.request("screen").catch(() => {});
   await sleep(1200); // 공식 앱도 연결 뒤 1.2초 기다린다
-  await request(CMD.time(new Date()), "시각 맞추기");
-  const info = await request(CMD.info(), "장비 정보");
+  await request(l, CMD.time(new Date()), "시각 맞추기");
+  const info = await request(l, CMD.info(), "장비 정보");
   const v = new DataView(info.buffer), data = { main_fw: v.getUint16(4, true), ble_fw: v.getUint16(6, true), battery_level: v.getUint8(10), offline_records: v.getUint16(11, true) };
-  await put({ event: "device_info", data });
+  await put({ event: "device_info", data }, l.id);
   if (data.offline_records) {
     $("offn").textContent = data.offline_records; $("offline").hidden = false;
     return state("", "잠깐 멈췄어요", "본체에 남은 기록을 먼저 확인해 주세요.");
   }
-  await begin();
+  await begin(l);
 }
-async function begin() {
+async function begin(l) {
   $("offline").hidden = true;
-  await setup();
-  if ($("auto").checked) await arm(); else state("", "준비 안 보냄", "측정 준비 없이 치는 시험이에요.");
+  await setup(l);
+  if ($("auto").checked) await arm(l); else state("", "준비 안 보냄", "측정 준비 없이 치는 시험이에요.");
 }
-async function unlink() {
-  if (!linked) return;
-  closing = true;
-  try { await request(CMD.setup(0, +$("club").value), "일반 모드 복원"); } catch (e) { put({ event: "error", data: e.message }).catch(() => {}); }
-  device.gatt.disconnect();
+async function unlink(l) {
+  if (!l?.linked) return;
+  l.closing = true;
+  try { await request(l, CMD.setup(0, +$("club").value), "일반 모드 복원"); } catch (e) { put({ event: "error", data: e.message }, l.id).catch(() => {}); }
+  if (l.linked) device.gatt.disconnect();
 }
 function onLost() {
-  linked = armed = seen2 = false; clearTimeout(stall); $("offline").hidden = true; buttons();
+  const l = L;
+  if (!l?.linked) return;
+  l.linked = l.armed = l.seen2 = false; clearTimeout(l.stall); $("offline").hidden = true; buttons();
   // 이미 받은 조각을 모두 처리한 뒤에 미완성 조립을 닫는다
-  inbox = inbox.then(() => { closeOpen(); if (!broken) return put({ event: closing ? "disconnected" : "connection_lost" }); }).catch(fail);
+  l.inbox = l.inbox.then(() => { clearTimeout(l.stall); closeOpen(l); if (!l.broken) return put({ event: l.closing ? "disconnected" : "connection_lost" }, l.id); }).catch(x => fail(x, l));
   $("connect").textContent = "다시 연결";
-  if (broken) return;
-  if (closing) state("", "시험을 끝냈어요", "아래에서 결과 파일을 저장해 주세요.");
+  if (l.broken) return;
+  if (l.closing) state("", "시험을 끝냈어요", "아래에서 결과 파일을 저장해 주세요.");
   else state("error", "연결이 끊겼어요", "\"다시 연결\"을 눌러 주세요. 받은 기록은 저장돼 있어요.");
 }
-function buttons() { $("connect").disabled = linked; $("stop").disabled = $("ready").disabled = !linked; }
+function buttons() { const on = !!L?.linked; $("connect").disabled = on; $("stop").disabled = $("ready").disabled = !on; }
 
 const guard = f => () => Promise.resolve().then(f).catch(fail);
 $("connect").onclick = async () => {
@@ -360,26 +380,27 @@ $("connect").onclick = async () => {
       device = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: "SC4PRO" }], optionalServices: [uuid(1)] });
       device.addEventListener("gattserverdisconnected", onLost);
     }
+    await L?.inbox; // 이전 연결에서 받은 조각을 다 정리한 뒤 새 연결을 연다
     await link();
   } catch (e) {
     if (e.name === "NotFoundError" && !device) state("", "장비를 고르지 않았어요", "본체 전원과 블루투스를 확인하고 다시 눌러 주세요.");
-    else { fail(e); if (!linked) device?.gatt.disconnect(); }
+    else { fail(e); if (!L?.linked) device?.gatt.disconnect(); }
   }
   buttons();
 };
-$("stop").onclick = guard(unlink);
-$("goon").onclick = guard(begin);
-$("ready").onclick = guard(() => $("offline").hidden ? arm() : null);
+$("stop").onclick = guard(() => unlink(L));
+$("goon").onclick = guard(() => begin(L));
+$("ready").onclick = guard(() => $("offline").hidden ? arm(L) : null);
 $("mode").onchange = $("club").onchange = guard(async () => {
-  if (!linked || !$("offline").hidden) return;
-  await setup();
-  if ($("auto").checked) await arm();
+  if (!L?.linked || !$("offline").hidden) return;
+  await setup(L);
+  if ($("auto").checked) await arm(L);
 });
 
 /* ---------- 내보내기 ---------- */
 async function report() {
   return JSON.stringify({ tool: "sc4-web-poc", version: VERSION, decoder: Sc4.ALGORITHM, exported_at: new Date().toISOString(), browser: navigator.userAgent,
-    counts: { ...n, max_ack_ms: maxAck }, marks, events: [...saved.values()], log: await readLog() }, null, 1);
+    counts: { ...n, max_ack_ms: maxAck }, marks, events: [...saved.values()].map(x => x.event), holds, log: await readLog() }, null, 1);
 }
 $("save").onclick = guard(async () => {
   const a = document.createElement("a"), d = new Date();
@@ -405,21 +426,23 @@ $("clear").onclick = async e => {
   try {
     db = await openDb();
     saved = new Map((await tx("events", "readonly", s => s.getAll())).map(r => [r.key, r]));
-    const before = saved.size;
-    let conn;
-    for (const r of await readLog()) {
+    for (const row of saved.values()) if (typeof row.event.raw_refs[0] === "number") row.event.raw_refs = row.event.raw_refs.map(refOf); // v0.2.0 형식
+    const before = saved.size, rows = await readLog(), raw = new Map(rows.map(r => [refOf(r.id), r.hex]));
+    for (const row of saved.values()) row.raws ??= row.event.raw_refs.map(x => raw.get(x));
+    let l = connect(null);
+    for (const r of rows) {
       show(r);
-      if (r.event === "connected" || (r.conn && r.conn !== conn)) { closeOpen(); asm = new Sc4.Assembler(); conn = r.conn; }
+      if (r.event === "connected" || (r.conn && r.conn !== l.id)) { closeOpen(l); l = connect(r.conn ?? null); }
       if (r.dir === "RX") {
         if (r.hex.includes("(")) continue;
         const f = bytes(r.hex);
-        if (!check(f) || (f[1] === 0x73 && !(await take(r)))) n.bad++;
+        if (!check(f) || (f[1] === 0x73 && !(await take(l, r)))) n.bad++;
       } else if (r.event === "mark") mark(r.data);
       else if (r.event === "miss") n[r.data]++;
       else if (r.event === "silent_detection") n.silent++;
-      else if (/^(disconnected|connection_lost)$/.test(r.event)) closeOpen();
+      else if (/^(disconnected|connection_lost)$/.test(r.event)) closeOpen(l);
     }
-    closeOpen(); asm = new Sc4.Assembler();
+    closeOpen(l);
     if (saved.size > before) $("msg").textContent = `저장 전에 끊긴 샷 ${saved.size - before}개를 원본에서 복구했어요.`;
   } catch (e) { problem = "이 브라우저에 기록을 저장할 수 없어요. 시크릿 모드가 아닌 창에서 열고, 같은 페이지의 다른 탭은 닫아 주세요."; }
   if (!problem && !window.isSecureContext) problem = "HTTPS 주소로 열어야 블루투스를 쓸 수 있어요.";

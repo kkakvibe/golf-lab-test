@@ -2,7 +2,7 @@
 // SC4 PRO 수신 해석: 프레임 검사 → 6조각 조립 → 공통 스키마 v0.2 이벤트.
 // 규격: research/sc4-protocol/BLE_PROTOCOL.md, 계획 v1.6 docs/04 §2. 장비로 보내는 코드는 없다.
 const Sc4 = (() => {
-  const ALGORITHM = "sc4-core/0.2.0", LIMIT = 11.1, LIMIT_TOL = 0.02;
+  const ALGORITHM = "sc4-core/0.2.1", LIMIT = 11.1, LIMIT_TOL = 0.001;
   const PART = {
     1: "year:B month:B day:B hour:B minute:B second:B mode:B club:B loft:f unit:B", 2: "pressure:f temperature:f ball_speed:f",
     3: "club_speed:f launch_angle:f carry:f", 4: "total:f apex:f total_spin:f",
@@ -31,52 +31,86 @@ const Sc4 = (() => {
   }
 
   /**
-   * 연결 하나의 조각 조립. 연결이 바뀌면 새로 만든다(세대 혼합 방지).
-   * feed 결과 type: opened/added, complete, duplicate, late, conflict.
-   * closed: 새 샷이 시작되어 미완성으로 닫힌 조립. held: 충돌로 정상 집계에서 빼야 하는 완성 조립.
+   * 연결 하나의 조각 조립. 연결마다 새로 만든다.
+   * 같은 index가 다시 쓰일 수 있어 index마다 세대(조립) 이력을 남긴다. seq 2~6에는 시각이 없으므로
+   * 어느 세대의 조각인지 가를 수 없으면 추측하지 않고 held로 발행을 막는다.
+   *
+   * feed 결과 type
+   *   opened/added 진행 중, complete 발행 가능, held 6조각이 모였지만 세대가 모호함
+   *   duplicate 조립 중 같은 조각이 다시 옴(명백한 재전송)
+   *   repeat 끝난 샷과 같은 조각이 다시 옴. 별개의 샷일 가능성이 남아 재전송으로 단정하지 않고 보존
+   *   late 닫힌 미완성 샷에 없던 조각, conflict 같은 자리에 다른 내용
+   * closed: 새 샷 때문에 닫힌 조립. retract: 이미 발행했다면 집계에서 빼야 하는 조립
    */
   class Assembler {
-    constructor() { this.byIndex = new Map(); this.open = null; }
-    #new(p) {
-      const closed = this.close();
-      this.open = { index: p.index, parts: {}, conflicts: [], status: "open" };
-      this.byIndex.set(p.index, this.open);
-      return closed;
-    }
+    constructor() { this.gens = new Map(); this.open = null; }
+    get all() { return [...this.gens.values()].flat(); }
     /** 남은 미완성 조립을 닫는다(새 샷, 끊김, 시험 종료). */
     close() {
       const a = this.open;
       this.open = null;
-      if (a && a.status === "open") a.status = "incomplete";
+      if (a?.status === "open") a.status = "incomplete";
       return a;
     }
-    feed(p, raw, ref) {
-      let a = this.byIndex.get(p.index), closed = null, type = "added";
-      const old = a?.parts[p.seq], time = x => [x.year, x.month, x.day, x.hour, x.minute, x.second].join();
-      const restarted = p.seq === 1 && old && time(old.data) !== time(p); // 장비가 index를 다시 쓴 새 샷
-      if (!a || restarted) { closed = this.#new(p); a = this.open; type = "opened"; }
-      else if (old?.raw === raw) return { type: "duplicate", assembly: a };
-      else if (old) {
-        // 어느 쪽이 맞는지 알 수 없다. 둘 다 남기고 정상 발행을 막는다
-        const held = a.status === "complete" ? a : null;
-        a.conflicts.push({ seq: p.seq, raw, ref });
-        a.status = "conflict";
-        return { type: "conflict", assembly: a, held };
-      } else if (a !== this.open) { a.conflicts.push({ seq: p.seq, raw, ref }); return { type: "late", assembly: a }; }
-      a.parts[p.seq] = { raw, ref, data: p };
+    #start(index) {
+      const gens = this.gens.get(index) ?? [], a = { index, parts: {}, conflicts: [], repeats: [], ambiguous: false, status: "open" };
+      // 새 seq 1보다 먼저 와서 앞 세대의 충돌로 보관된 조각은 이 세대의 것일 수 있다
+      for (const c of gens.at(-1)?.conflicts ?? []) {
+        if (c.offered) continue;
+        c.offered = a.ambiguous = true;
+        if (a.parts[c.seq]) { a.conflicts.push({ ...c }); a.status = "conflict"; } else a.parts[c.seq] = c;
+      }
+      const closed = this.close();
+      this.gens.set(index, [...gens, a]);
+      this.open = a;
+      return closed;
+    }
+    feed(data, raw, ref) {
+      const { index, seq } = data, gens = this.gens.get(index) ?? [], last = gens.at(-1), part = { seq, raw, ref, data };
+      const has = g => g.parts[seq]?.raw === raw;
+      const again = g => { if (g === this.open) return { type: "duplicate", assembly: g }; g.repeats.push(part); return { type: "repeat", assembly: g }; };
+      const clash = g => {
+        const retract = g.status === "complete" ? g : null;
+        g.conflicts.push(part); g.status = "conflict";
+        return { type: "conflict", assembly: g, retract };
+      };
+      let closed = null, type = "added";
+      if (seq === 1) {
+        const time = x => [x.year, x.month, x.day, x.hour, x.minute, x.second].join(), known = gens.findLast(g => g.parts[1] && time(g.parts[1].data) === time(data));
+        if (known) return has(known) ? again(known) : clash(known);
+        if (!last || last !== this.open || last.parts[1]) { closed = this.#start(index); type = "opened"; }
+      } else if (!last) { closed = this.#start(index); type = "opened"; }
+      else {
+        const older = gens.slice(0, -1).findLast(has);
+        if (has(last)) return again(last);
+        if (last !== this.open) {
+          if (older) return again(older);
+          if (last.parts[seq]) return clash(last);
+          last.conflicts.push(part);
+          return { type: "late", assembly: last };
+        }
+        if (last.parts[seq]) return older ? again(older) : clash(last);
+        if (older) last.ambiguous = true; // 앞 세대의 재전송인지, 우연히 같은 새 조각인지 알 수 없다
+      }
+      const a = this.open;
+      a.parts[seq] = part;
       if (mask(a) !== 63) return { type, assembly: a, closed };
       this.open = null;
-      if (a.status !== "open") return { type: "conflict", assembly: a, closed };
-      a.status = "complete";
-      return { type: "complete", assembly: a, closed };
+      if (a.status === "open") a.status = a.ambiguous ? "held" : "complete";
+      return { type: a.status, assembly: a, closed };
     }
   }
+  /** 재접속 등으로 다시 받은 샷인지. earlier: 장비 시각·index·모드가 같은 기존 샷의 원본 6개 목록들 */
+  const compare = (raws, earlier) => !earlier.length ? "new" : earlier.some(e => e.join() === raws.join()) ? "repeat" : "conflict";
   const mask = a => Object.keys(a.parts).reduce((m, s) => m | 1 << (s - 1), 0);
   const refs = a => Object.keys(a.parts).map(s => a.parts[s].ref);
+  const raws = a => Object.keys(a.parts).map(s => a.parts[s].raw);
   const merge = a => { const { seq, ...r } = Object.assign({}, ...Object.values(a.parts).map(p => p.data)); return r; };
 
   function deviceTime(r) {
-    const d = new Date(Date.UTC(2000 + r.year, r.month - 1, r.day, r.hour, r.minute, r.second)), s = d.toISOString().slice(0, 19);
+    const d = new Date(Date.UTC(2000 + r.year, r.month - 1, r.day, r.hour, r.minute, r.second));
+    if (Number.isNaN(d.getTime())) return null;
+    const s = d.toISOString().slice(0, 19);
     const p = n => String(n).padStart(2, "0");
     return s === `${2000 + r.year}-${p(r.month)}-${p(r.day)}T${p(r.hour)}:${p(r.minute)}:${p(r.second)}` ? s : null;
   }
@@ -144,9 +178,9 @@ const Sc4 = (() => {
 
   /** 완성된 조립 → v0.2 이벤트. 단위·모드·날짜를 확인하지 못하면 event 없이 격리 사유만 준다. */
   function toEvent(a, ctx) {
+    if (mask(a) !== 63) return { event: null, quarantine: ["packet_incomplete"] };
+    if (a.status !== "complete") return { event: null, quarantine: ["packet_conflict"] };
     const r = merge(a), device_time = deviceTime(r), quarantine = [];
-    if (mask(a) !== 63) quarantine.push("packet_incomplete");
-    if (a.status === "conflict") quarantine.push("packet_conflict");
     if (r.unit !== 4) quarantine.push("unit_unverified");
     if (r.mode !== 0 && r.mode !== 255) quarantine.push("mode_unverified");
     if (!device_time) quarantine.push("out_of_range");
@@ -162,6 +196,6 @@ const Sc4 = (() => {
       raw_refs: refs(a), reason_codes: [], metrics: metrics(r),
     } };
   }
-  return { ALGORITHM, bytes, hex, check, decodeShot, decodeHistory, Assembler, mask, refs, merge, metrics, toEvent };
+  return { ALGORITHM, bytes, hex, check, decodeShot, decodeHistory, Assembler, compare, mask, refs, raws, merge, deviceTime, metrics, toEvent };
 })();
 if (typeof module !== "undefined") module.exports = Sc4;
