@@ -2,17 +2,17 @@
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="robots" content="noindex,nofollow">
 <title>SC4 PRO 연결 시험</title>
 <style>
 :root{color-scheme:light;--bg:#e9eaec;--card:#fff;--ink:#141517;--sub:#565a61;--line:#cfd2d6;--hot:#d63f00;--ok:#0b6b3a}
 *{box-sizing:border-box;min-width:0}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,"Noto Sans KR",sans-serif;font-variant-numeric:tabular-nums}
-main{max-width:760px;margin:auto;padding:0 16px 40px}
+main{max-width:760px;margin:auto;padding:0 16px calc(40px + var(--safe-area-inset-bottom,env(safe-area-inset-bottom,0px)))}
 h1{font-size:20px;margin:0}h2{font-size:18px;margin:28px 0 8px}
 p{margin:6px 0}.sub{color:var(--sub);font-size:14px}
-#state{background:#33363b;color:#fff;padding:18px 16px 20px}
+#state{background:#33363b;color:#fff;padding:calc(18px + var(--safe-area-inset-top,env(safe-area-inset-top,0px))) 16px 20px}
 #state>div{max-width:760px;margin:auto}
 #state[data-s=ready]{background:var(--ok)}#state[data-s=busy]{background:var(--hot)}#state[data-s=error]{background:#8f1020}
 #big{font-size:34px;font-weight:750;line-height:1.15;margin:8px 0 4px}
@@ -74,14 +74,16 @@ pre{background:#141517;color:#dfe2e6;font-size:12px;line-height:1.45;padding:10p
   <h2>통신 기록</h2>
   <pre id="log" tabindex="0"></pre>
 </main>
-<script src="sc4-core.js?v=0.2.2"></script>
+<script src="sc4-core.js?v=0.2.3"></script>
 <script>
 "use strict";
 // 규격: BLE_PROTOCOL.md, 계획 v1.6.2. 보낼 수 있는 명령은 아래 CMD 다섯 개뿐이다.
-const VERSION = "0.2.4";
+const VERSION = "0.2.5";
 const uuid = n => `5034000${n}-2065-6964-6461-63676e697773`;
 const $ = id => document.getElementById(id);
 const { hex, bytes, check } = Sc4;
+// 안드로이드 앱 안에서는 연결·저장·ACK를 Kotlin(Sc4Plugin)이 맡고, 이 페이지는 저장된 원본을 읽어 해석하고 보여 준다
+const app = window.Capacitor?.isNativePlatform?.() ? window.Capacitor.Plugins.Sc4 : null;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 /* ---------- 명령 ---------- */
@@ -118,14 +120,24 @@ const tx = (store, mode, run) => new Promise((ok, no) => {
 });
 const session = crypto.randomUUID();
 async function put(e, conn = L?.id ?? null) {
+  if (app) { await app.note({ event: e.event, data: JSON.stringify(e.data ?? null), conn }); return pump(); }
   const rec = { t: Date.now(), mono: performance.now(), session, conn, ...e };
   const id = await tx("log", "readwrite", s => s.add(rec));
   show(rec);
   return { ...rec, id };
 }
+const page = async after => (await app.frames({ after })).rows.map(({ data, ...r }) => data == null ? r : { ...r, data: JSON.parse(data) });
 const readLog = async () => {
+  if (app) { const all = []; for (let more; (more = await page(all.at(-1)?.id ?? 0)).length;) all.push(...more); return all; }
   const [keys, rows] = await Promise.all([tx("log", "readonly", s => s.getAllKeys()), tx("log", "readonly", s => s.getAll())]);
   return rows.map((r, i) => ({ ...r, id: keys[i] }));
+};
+const events = app ? {
+  all: async () => (await app.events()).rows.map(x => ({ ...JSON.parse(x.row), ...(x.review && { review: JSON.parse(x.review) }) })),
+  add: row => app.addEvent({ id: +row.key, row: JSON.stringify(row) }),
+  review: row => app.reviewEvent({ id: +row.key, review: JSON.stringify(row.review) }),
+} : {
+  all: () => tx("events", "readonly", s => s.getAll()), add: row => tx("events", "readwrite", s => s.add(row)), review: row => tx("events", "readwrite", s => s.put(row)),
 };
 function show(r) {
   const t = new Date(r.t).toTimeString().slice(0, 8) + "." + String(r.t % 1000).padStart(3, "0");
@@ -189,7 +201,7 @@ $("shots").onclick = e => {
   const data = { id: b.closest("article").dataset.id, k: b.dataset.k, v: b.dataset.v };
   mark(data); put({ event: "mark", data }).catch(fail);
 };
-document.querySelectorAll("[data-miss]").forEach(b => b.onclick = () => { n[b.dataset.miss]++; paint(); put({ event: "miss", data: b.dataset.miss }).catch(fail); });
+document.querySelectorAll("[data-miss]").forEach(b => b.onclick = () => { if (!app) { n[b.dataset.miss]++; paint(); } put({ event: "miss", data: b.dataset.miss }).catch(fail); });
 
 /* ---------- 조립: 실시간 수신과 새로고침 복구가 같은 경로를 쓴다 ---------- */
 let saved = new Map();
@@ -212,7 +224,7 @@ function closeOpen(l) { const a = l.asm.close(); if (a?.status === "incomplete")
 async function retract(row, why) {
   if (row.review) return;
   row.review = { why, decoder: Sc4.ALGORITHM, at: new Date().toISOString() };
-  await tx("events", "readwrite", s => s.put(row));
+  await events.review(row);
   if (cards[row.key]) hold(row);
 }
 async function take(l, rec) {
@@ -228,15 +240,15 @@ async function take(l, rec) {
   if (r.type === "complete") {
     const key = a.key = keyOf(a), raws = Sc4.raws(a), sid = rec.session ?? "00000000-0000-4000-8000-000000000000"; // v0.1 기록에는 세션이 없다
     let row = saved.get(key);
-    // device_id는 장비가 하나뿐인 시험용 고정값. 제품은 장비별 로컬 불투명 ID를 써야 한다
-    const { event, quarantine } = Sc4.toEvent(a, { uuid: () => crypto.randomUUID(), next: k => nextIndex(k, sid), session_id: sid, device_id: "local-sc4pro",
+    // 앱은 장비별 로컬 ID를 준다. 웹의 "local-sc4pro"는 장비가 하나뿐인 시험용 고정값이다
+    const { event, quarantine } = Sc4.toEvent(a, { uuid: () => crypto.randomUUID(), next: k => nextIndex(k, sid), session_id: sid, device_id: l.device ?? "local-sc4pro",
       connection_id: l.id, received_at: new Date(rec.t).toISOString(), source: "device_live" });
     r.quarantine = quarantine;
     if (event) {
       const twins = [...saved.values()].filter(x => +x.key < +key && ["device_time", "device_index", "device_mode"].every(k => x.event[k] === event[k]));
       r.verdict = Sc4.compare(raws, twins.map(x => x.raws));
       if (r.verdict === "new") {
-        if (!row) { row = { key, raws, decoder: Sc4.ALGORITHM, event }; await tx("events", "readwrite", s => s.add(row)); saved.set(key, row); }
+        if (!row) { row = { key, raws, decoder: Sc4.ALGORITHM, event }; await events.add(row); saved.set(key, row); }
         confirmed.add(key); // 이번 실행에서 원본만으로 다시 정상 판정됨
         card(row);
       } else {
@@ -410,16 +422,52 @@ $("mode").onchange = $("club").onchange = guard(async () => {
   if ($("auto").checked) await arm(L);
 });
 
+/* ---------- 앱: 새 원본을 읽어 새로고침 복구와 같은 경로로 해석한다 ---------- */
+let last = 0, appVersion, trouble = "", pumping = Promise.resolve();
+function pump() {
+  return pumping = pumping.then(async () => {
+    for (let rows; (rows = await page(last)).length;) for (const r of rows) { last = r.id; L = await replay(L ?? connect(null, 0), r); }
+  }).catch(fail);
+}
+function follow(s) { // 연결 상태는 Kotlin이 알려 준다
+  const on = s.running, [k, big, hint] = {
+    connecting: ["", "연결 중", ""], arming: ["", "준비 중", "본체에 측정 준비를 보내고 있어요."], ready: ["ready", "치세요", trouble || "측정 준비를 보냈어요."],
+    idle: ["", "준비 안 보냄", "측정 준비를 보낸 뒤 치세요."], measuring: ["busy", "측정 중", "일반 샷은 결과까지 6초쯤 걸려요."],
+    silent: ["ready", "다시 치세요", "스윙은 감지됐지만 샷 데이터가 오지 않았어요."], offline: ["", "잠깐 멈췄어요", "본체에 남은 기록을 먼저 확인해 주세요."],
+    error: ["error", "문제가 생겼어요", s.detail], failed: ["error", "연결하지 못했어요", "본체 전원을 확인하고 공식 앱을 완전히 닫은 뒤 다시 눌러 주세요."],
+    lost: ["error", "연결이 끊겼어요", "\"다시 연결\"을 눌러 주세요. 받은 기록은 저장돼 있어요."], ended: ["", "시험을 끝냈어요", "아래에서 결과 파일을 저장해 주세요."],
+  }[s.state] ?? ["", "연결 전", "공식 앱의 기록 업로드를 끝내고 앱을 완전히 닫은 뒤 연결하세요."];
+  appVersion = s.app;
+  state(k, big, hint);
+  $("offline").hidden = !(on && s.state === "offline"); $("offn").textContent = s.detail ?? "";
+  $("connect").disabled = on; $("stop").disabled = $("ready").disabled = !on;
+  if (["lost", "ended"].includes(s.state)) $("connect").textContent = "다시 연결";
+}
+if (app) {
+  const config = () => ({ mode: +$("mode").value, club: +$("club").value, auto: $("auto").checked });
+  $("connect").onclick = async () => {
+    $("connect").disabled = true; trouble = ""; state("", "찾는 중", "본체 전원을 켜 주세요.");
+    try { await app.connect(config()); } catch (e) { fail(e); $("connect").disabled = false; }
+  };
+  $("stop").onclick = guard(() => app.disconnect());
+  $("goon").onclick = guard(() => app.goOn());
+  $("ready").onclick = guard(() => app.ready());
+  $("mode").onchange = $("club").onchange = $("auto").onchange = guard(() => app.configure(config()));
+  $("clear").hidden = true;
+}
+
 /* ---------- 내보내기 ---------- */
 async function report() {
   const rows = [...saved.values()];
-  return JSON.stringify({ tool: "sc4-web-poc", version: VERSION, decoder: Sc4.ALGORITHM, exported_at: new Date().toISOString(), browser: navigator.userAgent,
+  return JSON.stringify({ tool: "sc4-web-poc", version: VERSION, app: appVersion, decoder: Sc4.ALGORITHM, exported_at: new Date().toISOString(), browser: navigator.userAgent,
     counts: { ...n, max_ack_ms: maxAck }, marks, events: rows.filter(x => !x.review).map(x => x.event), withheld: rows.filter(x => x.review).map(({ event, review, decoder }) => ({ review, decoder, event })), holds, log: await readLog() }, null, 1);
 }
 $("save").onclick = guard(async () => {
   const a = document.createElement("a"), d = new Date();
+  const name = `sc4-test-${d.getMonth() + 1}-${d.getDate()}-${d.getHours()}${String(d.getMinutes()).padStart(2, "0")}.json`;
+  if (app) { if ((await app.export({ name, text: await report() })).saved) $("msg").textContent = "고른 위치에 저장했어요."; return; }
   a.href = URL.createObjectURL(new Blob([await report()], { type: "application/json" }));
-  a.download = `sc4-test-${d.getMonth() + 1}-${d.getDate()}-${d.getHours()}${String(d.getMinutes()).padStart(2, "0")}.json`;
+  a.download = name;
   a.click(); $("msg").textContent = "다운로드 폴더에 저장했어요.";
 });
 $("copy").onclick = async () => {
@@ -434,29 +482,42 @@ $("clear").onclick = async e => {
 };
 
 /* ---------- 시작: 원본에서 다시 조립해 저장 전에 끊긴 이벤트까지 복구 ---------- */
+/** 저장된 기록 한 줄을 반영하고 그 줄이 속한 연결을 돌려준다. */
+async function replay(l, r) {
+  show(r);
+  if (r.event === "connected" || (r.conn && r.conn !== l.id)) { closeOpen(l); l = connect(r.conn ?? null, r.t); l.device = r.data?.device_id; }
+  if (r.dir === "RX") {
+    if (r.hex.includes("(")) return l;
+    const f = bytes(r.hex);
+    if (!check(f)) n.bad++;
+    else if (f[1] === 0x73) {
+      const got = await take(l, r);
+      if (!got) n.bad++;
+      l.part = r;
+      trouble = got && (["held", "conflict"].includes(got.type) || got.quarantine?.length || got.verdict === "conflict") ? "방금 샷은 온전한지 알 수 없어 보관만 했어요." : "";
+    }
+    paint();
+  } else if (r.dir === "TX") { if (l.part && r.hex.startsWith("5373")) { maxAck = Math.max(maxAck, Math.round(r.mono - l.part.mono)); l.part = null; } }
+  else if (r.event === "mark") mark(r.data);
+  else if (r.event === "miss") { n[r.data]++; paint(); }
+  else if (r.event === "silent_detection") { n.silent++; paint(); }
+  else if (/^(disconnected|connection_lost)$/.test(r.event)) closeOpen(l);
+  return l;
+}
 (async () => {
   paint();
   let problem = "";
   try {
-    db = await openDb();
-    saved = new Map((await tx("events", "readonly", s => s.getAll())).map(r => [r.key, r]));
+    if (!app) db = await openDb();
+    saved = new Map((await events.all()).map(r => [r.key, r]));
     for (const row of saved.values()) if (typeof row.event.raw_refs[0] === "number") row.event.raw_refs = row.event.raw_refs.map(refOf); // v0.2.0 형식
     const before = saved.size, rows = await readLog(), raw = new Map(rows.map(r => [refOf(r.id), r.hex]));
     for (const row of saved.values()) row.raws ??= row.event.raw_refs.map(x => raw.get(x));
     let l = connect(null, 0), changed = 0;
-    for (const r of rows) {
-      show(r);
-      if (r.event === "connected" || (r.conn && r.conn !== l.id)) { closeOpen(l); l = connect(r.conn ?? null, r.t); }
-      if (r.dir === "RX") {
-        if (r.hex.includes("(")) continue;
-        const f = bytes(r.hex);
-        if (!check(f) || (f[1] === 0x73 && !(await take(l, r)))) n.bad++;
-      } else if (r.event === "mark") mark(r.data);
-      else if (r.event === "miss") n[r.data]++;
-      else if (r.event === "silent_detection") n.silent++;
-      else if (/^(disconnected|connection_lost)$/.test(r.event)) closeOpen(l);
-    }
-    closeOpen(l);
+    for (const r of rows) l = await replay(l, r);
+    const now = app && await app.status();
+    if (now?.running && now.conn === l.id) L = l; else closeOpen(l); // 화면만 다시 열렸다면 받던 샷을 이어 간다
+    last = rows.at(-1)?.id ?? 0;
     // 이전 버전이 저장했지만 지금 규칙으로는 정상이라고 할 수 없는 이벤트
     for (const row of saved.values()) {
       if (row.event.assembly_status === "conflict") await retract(row, "packet_conflict"); // v0.2.1까지의 충돌 표시
@@ -466,6 +527,13 @@ $("clear").onclick = async e => {
     if (changed) $("msg").textContent = `이전 버전이 저장한 샷 ${changed}개는 온전한지 확인되지 않아 집계에서 뺐어요. 기록은 그대로 있어요.`;
     else if (saved.size > before) $("msg").textContent = `저장 전에 끊긴 샷 ${saved.size - before}개를 원본에서 복구했어요.`;
   } catch (e) { problem = "이 브라우저에 기록을 저장할 수 없어요. 시크릿 모드가 아닌 창에서 열고, 같은 페이지의 다른 탭은 닫아 주세요."; }
+  if (app && !problem) {
+    app.addListener("row", pump);
+    app.addListener("state", s => pump().then(() => follow(s)));
+    const sync = async () => { await pump(); follow(await app.status()); };
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) sync().catch(fail); }); // 화면이 꺼진 동안 쌓인 원본
+    return await sync();
+  }
   if (!problem && !window.isSecureContext) problem = "HTTPS 주소로 열어야 블루투스를 쓸 수 있어요.";
   else if (!problem && !navigator.bluetooth) problem = "이 브라우저는 블루투스 연결을 지원하지 않아요. 안드로이드나 PC의 크롬으로 열어 주세요.";
   if (problem) { $("env").textContent = problem; $("env").hidden = false; }
